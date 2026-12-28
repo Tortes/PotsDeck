@@ -775,20 +775,37 @@
       opacity: 0.88;
     }
 
-    .weight-track {
-      height: 2px;
-      border-radius: 2px;
+    .agent-ctx {
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
+      font-size: 10.5px;
+      color: var(--pd-muted);
+      white-space: nowrap;
+      flex: none;
+    }
+
+    .agent-ctx.tone-wait { color: var(--pd-wait); }
+    .agent-ctx.tone-fail { color: var(--pd-fail); }
+
+    .weight-track,
+    .ctx-track {
+      height: 3px;
+      border-radius: 3px;
       background: var(--pd-border);
       overflow: hidden;
       margin-top: 2px;
     }
 
-    .weight-fill {
+    .weight-fill,
+    .ctx-fill {
       height: 100%;
-      border-radius: 2px;
+      border-radius: 3px;
       background: var(--pd-muted);
       transition: width 260ms ease;
     }
+
+    .ctx-fill.tone-ok { background: var(--pd-run); }
+    .ctx-fill.tone-wait { background: var(--pd-wait); }
+    .ctx-fill.tone-fail { background: var(--pd-fail); }
 
     .agent-item.state-run .weight-fill { background: var(--pd-run); }
     .agent-item.state-wait .weight-fill { background: var(--pd-wait); }
@@ -934,6 +951,23 @@
       color: var(--pd-text);
       background: var(--pd-hover);
     }
+
+    .session-ctx {
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--pd-muted);
+      background: var(--pd-elevated);
+      border: 1px solid var(--pd-border);
+      padding: 2px 7px;
+      border-radius: 5px;
+      white-space: nowrap;
+      flex: none;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .session-ctx.tone-wait { color: var(--pd-wait); background: var(--pd-wait-bg); border-color: transparent; }
+    .session-ctx.tone-fail { color: var(--pd-fail); background: var(--pd-fail-bg); border-color: transparent; }
 
     .session-actions {
       display: flex;
@@ -1351,6 +1385,10 @@
     .topo-node-title { font-size: 12px; font-weight: 500; color: var(--pd-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 5px; }
     .topo-node-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--pd-subtle); font-variant-numeric: tabular-nums; }
     .topo-node-pwd { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace; font-size: 10.5px; color: var(--pd-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--pd-border); }
+    .topo-node-ctx { display: flex; flex-direction: column; gap: 3px; margin-top: 5px; }
+    .topo-node-ctx-row { display: flex; align-items: center; justify-content: space-between; font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace; font-size: 10.5px; color: var(--pd-muted); font-variant-numeric: tabular-nums; }
+    .topo-node-ctx-row.tone-wait { color: var(--pd-wait); }
+    .topo-node-ctx-row.tone-fail { color: var(--pd-fail); }
 
     /* Composer */
     .composer-wrap {
@@ -1507,6 +1545,9 @@
       line-height: 1.2;
     }
     .ring-sub { font-size: 11.5px; color: var(--pd-muted); font-variant-numeric: tabular-nums; }
+    .tok-summary-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .tok-summary-total { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace; font-size: 16px; font-weight: 600; color: var(--pd-text); font-variant-numeric: tabular-nums; }
+    .tok-summary-cost { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace; font-size: 12px; color: var(--pd-muted); font-variant-numeric: tabular-nums; }
 
     .spark-card {
       padding: 9px 10px 7px;
@@ -1683,7 +1724,7 @@
         box-shadow: var(--pd-shadow);
       }
       .left-rail.drawer-open { display: flex; }
-      .slash, .bot-badge, .session-model { display: none; }
+      .slash, .bot-badge, .session-model, .session-ctx { display: none; }
       .feed { padding: 14px 12px 20px; }
       .composer-wrap { padding: 8px 12px 12px; }
       .session-header { padding: 0 12px; }

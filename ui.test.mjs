@@ -40,8 +40,8 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
   writable:true,
   selected:'c1',
   agents:[
-   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5,pwd:'/home/demo/.pots/bots/ada/workspace'},
-   {id:'c1',conversationId:'2',title:'Hello',model:'GPT-5',state:0,parent:'Main',pwd:'/home/demo/project',usage:{input:20,output:5,cacheRead:10,cacheWrite:0,latest:35,total:35,cost:0.01}}
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5,pwd:'/home/demo/.pots/bots/ada/workspace',context:{used:42000,window:200000,compactAt:170000,pct:21}},
+   {id:'c1',conversationId:'2',title:'Hello',model:'GPT-5',state:0,parent:'Main',pwd:'/home/demo/project',context:{used:50000,window:200000,compactAt:null,pct:25},usage:{input:20,output:5,cacheRead:10,cacheWrite:0,latest:35,total:35,cost:0.01}}
   ],
   messages:[
    {id:'1-0',role:'assistant',text:'Checking `<script>x</script>` and <img src=x onerror=alert(1)>'},
@@ -87,8 +87,17 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  assert.match(el('feedInner').innerHTML,/42 passed/)
  assert.match(el('inspector').innerHTML,/35/)
  assert.match(el('agentList').innerHTML,/~\/project/)
+ assert.match(el('agentList').innerHTML,/42k\/200k/)
+ assert.match(el('agentList').innerHTML,/21%/)
+ assert.match(el('agentList').innerHTML,/50k\/200k/)
+ assert.match(el('agentList').innerHTML,/25%/)
  assert.match(el('sessionHeader').innerHTML,/~\/project/)
+ assert.match(el('sessionHeader').innerHTML,/50k\/200k/)
+ assert.match(el('sessionHeader').innerHTML,/25%/)
  assert.match(el('inspector').innerHTML,/~\/project/)
+ assert.match(el('inspector').innerHTML,/25%/)
+ assert.match(el('inspector').innerHTML,/50k/)
+ assert.match(el('inspector').innerHTML,/200k/)
 
  // Enter control mode via session header button
  assert.match(el('composerWrap').innerHTML,/composerTakeBtn/)
@@ -122,4 +131,8 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  assert.match(el('topologyView').innerHTML,/topo-canvas/)
  assert.match(el('topologyView').innerHTML,/c1/)
  assert.match(el('topologyView').innerHTML,/~\/project/)
+ assert.match(el('topologyView').innerHTML,/42k\/200k/)
+ assert.match(el('topologyView').innerHTML,/21%/)
+ assert.match(el('topologyView').innerHTML,/50k\/200k/)
+ assert.match(el('topologyView').innerHTML,/25%/)
 })

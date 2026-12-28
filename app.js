@@ -109,6 +109,8 @@
       output: '输出',
       liveExec: 'LIVE',
       cacheHit: '缓存',
+      contextTitle: '上下文',
+      compactAt: '压缩',
       throughput: '速率变化',
       tokPerSec: 'tok/s',
       tokenUsage: 'Tokens',
@@ -185,6 +187,8 @@
       output: 'Output',
       liveExec: 'LIVE',
       cacheHit: 'cache',
+      contextTitle: 'Context',
+      compactAt: 'compact @',
       throughput: 'Throughput',
       tokPerSec: 'tok/s',
       tokenUsage: 'Tokens',
@@ -278,6 +282,25 @@
     if (home && p === home) return '~';
     if (home && (p.startsWith(home + '/') || p.startsWith(home + '\\'))) return '~' + p.slice(home.length);
     return p;
+  };
+  const fmtPct = pct => {
+    if (pct == null || !Number.isFinite(pct)) return '—';
+    if (pct > 0 && pct < 1) return pct.toFixed(1) + '%';
+    return Math.round(pct) + '%';
+  };
+  const ctxTone = pct => (pct != null && pct >= 85 ? 'fail' : pct != null && pct >= 65 ? 'wait' : 'ok');
+  const ctxCompactText = ctx => {
+    if (!ctx) return '';
+    if (ctx.window) return `${fmtCompact(ctx.used)}/${fmtCompact(ctx.window)} · ${fmtPct(ctx.pct)}`;
+    if (ctx.used) return fmtCompact(ctx.used);
+    return '';
+  };
+  const ctxTitle = ctx => {
+    if (!ctx) return '';
+    const base = ctx.window
+      ? `${fmt(ctx.used)} / ${fmt(ctx.window)} (${fmtPct(ctx.pct)})`
+      : `${fmt(ctx.used)}`;
+    return ctx.compactAt ? `${base} · ${tr('compactAt')} ${fmt(ctx.compactAt)}` : base;
   };
 
   function eqHtml(paused = false) {
@@ -616,7 +639,17 @@
           const rightStat = elSec != null
             ? `<span class="agent-timer">${fmtElapsed(elSec)}</span>`
             : `<span class="agent-tok">${fmtCompact(a.usage?.total)}</span>`;
-          const pct = a.usage?.total ? Math.max(5, Math.round(100 * a.usage.total / maxTok)) : 0;
+          const hasCtxPct = a.context?.pct != null;
+          const tone = hasCtxPct ? ctxTone(a.context.pct) : '';
+          const pct = hasCtxPct
+            ? Math.max(a.context.used > 0 ? 3 : 0, Math.min(100, a.context.pct))
+            : (a.usage?.total ? Math.max(5, Math.round(100 * a.usage.total / maxTok)) : 0);
+          const ctxLabel = hasCtxPct
+            ? `${fmtCompact(a.context.used)}/${fmtCompact(a.context.window)} · ${fmtPct(a.context.pct)}`
+            : fmtCompact(a.usage?.total);
+          const trackHtml = hasCtxPct
+            ? `<div class="ctx-track" title="${esc(ctxTitle(a.context))}"><div class="ctx-fill tone-${tone}" style="width:${pct}%"></div></div>`
+            : `<div class="weight-track"><div class="weight-fill" style="width:${pct}%"></div></div>`;
           const pwdLine = a.pwd ? `<div class="agent-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
           return `<button class="agent-item state-${sk} ${isActive ? 'active' : ''}" data-agent="${esc(a.id)}" type="button">
             <div class="agent-top">
@@ -629,10 +662,10 @@
             <div class="agent-title">${esc(a.title || a.id)}</div>
             <div class="agent-meta">
               <span class="agent-model">${esc(a.model || '—')}</span>
-              <span class="tnum">${fmtCompact(a.usage?.total)}</span>
+              <span class="agent-ctx ${tone ? 'tone-' + tone : ''}" title="${esc(ctxTitle(a.context))}">${esc(ctxLabel)}</span>
             </div>
             ${pwdLine}
-            <div class="weight-track"><div class="weight-fill" style="width:${pct}%"></div></div>
+            ${trackHtml}
           </button>`;
         }).join('');
       }
@@ -689,6 +722,10 @@
 
     const sk = STATE_KEYS[a.state] || 'idle';
     const pillDot = a.state === 0 ? eqHtml(!liveEnabled) : `<span class="dot dot-${sk}"></span>`;
+    const ctxText = ctxCompactText(a.context);
+    const ctxBadge = ctxText
+      ? `<span class="session-ctx ${a.context?.pct != null ? 'tone-' + ctxTone(a.context.pct) : ''}" title="${esc(ctxTitle(a.context))}">${esc(ctxText)}</span>`
+      : '';
     const pwdPill = a.pwd ? `<button id="sessionPwdBtn" class="session-pwd" type="button" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</button>` : '';
     sessionHeader.innerHTML = `
       <div class="energy-beam"></div>
@@ -697,6 +734,7 @@
         <span class="session-title">${esc(a.title || a.id)}</span>
         <span class="status-pill s-${a.state}">${pillDot}${esc(stateLabel(a.state))}</span>
         <span class="session-model mono">${esc(a.model || '')}</span>
+        ${ctxBadge}
         ${pwdPill}
       </div>
       <div class="session-actions">${foldBtn}${actionsHtml}</div>
@@ -804,10 +842,10 @@
     const children = agents.slice(1);
     const rowsCount = Math.max(1, Math.ceil(children.length / 2));
     const W = 800;
-    const rowGap = 132;
-    const firstRowY = 232;
-    const H = Math.max(400, firstRowY + (rowsCount - 1) * rowGap + 128);
-    const rootPos = { x: W / 2, y: 80 };
+    const rowGap = 156;
+    const firstRowY = 260;
+    const H = Math.max(430, firstRowY + (rowsCount - 1) * rowGap + 140);
+    const rootPos = { x: W / 2, y: 88 };
     const leftX = 196;
     const rightX = W - 196;
     const halfNodeW = 106;
@@ -824,10 +862,10 @@
     let edgesSvg = '';
     for (const c of children) {
       const dst = positions[c.id];
-      const startY = rootPos.y + 49;
+      const startY = rootPos.y + 62;
       let d;
       if (dst.side === 'center') {
-        d = `M ${rootPos.x} ${startY} L ${dst.x} ${dst.y - 51}`;
+        d = `M ${rootPos.x} ${startY} L ${dst.x} ${dst.y - 62}`;
       } else {
         const endX = dst.side === 'left' ? dst.x + halfNodeW : dst.x - halfNodeW;
         const turnR = 22;
@@ -852,6 +890,18 @@
       const right = elSec != null
         ? `<span class="agent-timer">${fmtElapsed(elSec)}</span>`
         : `<span class="mono">${fmtCompact(a.usage?.total)}</span>`;
+      const hasCtxPct = a.context?.pct != null;
+      const tone = hasCtxPct ? ctxTone(a.context.pct) : '';
+      const barPct = hasCtxPct ? Math.max(a.context.used > 0 ? 3 : 0, Math.min(100, a.context.pct)) : 0;
+      const ctxRow = a.context && (a.context.window || a.context.used)
+        ? `<div class="topo-node-ctx" title="${esc(ctxTitle(a.context))}">
+            <div class="topo-node-ctx-row ${tone ? 'tone-' + tone : ''}">
+              <span>${esc(a.context.window ? `${fmtCompact(a.context.used)}/${fmtCompact(a.context.window)}` : fmtCompact(a.context.used))}</span>
+              <span>${esc(hasCtxPct ? fmtPct(a.context.pct) : '')}</span>
+            </div>
+            ${hasCtxPct ? `<div class="ctx-track"><div class="ctx-fill tone-${tone}" style="width:${barPct}%"></div></div>` : ''}
+          </div>`
+        : '';
       const pwdRow = a.pwd ? `<div class="topo-node-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
       return `<button class="topo-node ${isRoot ? 'is-root' : ''} ${isSel ? 'selected' : ''}" data-topo-id="${esc(a.id)}" style="left:${(p.x / W * 100).toFixed(2)}%;top:${(p.y / H * 100).toFixed(2)}%" type="button">
         <div class="topo-node-top">
@@ -863,6 +913,7 @@
           <span>${esc(a.model || '—')}</span>
           <span>${esc(stateLabel(a.state))}</span>
         </div>
+        ${ctxRow}
         ${pwdRow}
       </button>`;
     };
@@ -953,21 +1004,21 @@
     </svg>`;
   }
 
-  function buildDonutSvg(segments, totalSum) {
+  function buildContextRingSvg(pct) {
     const R = 25;
     const C = 2 * Math.PI * R;
-    if (totalSum <= 0) {
+    if (pct == null || !Number.isFinite(pct)) {
       return `<svg width="64" height="64" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="${R}" fill="none" stroke="var(--pd-border)" stroke-width="6"/></svg>`;
     }
-    let offset = 0;
-    const arcs = segments.map(s => {
-      if (!s.val) return '';
-      const len = C * (s.val / totalSum);
-      const html = `<circle cx="32" cy="32" r="${R}" fill="none" stroke="${s.color}" stroke-width="6" stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 32 32)"/>`;
-      offset += len;
-      return html;
-    }).join('');
-    return `<svg width="64" height="64" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="${R}" fill="none" stroke="var(--pd-elevated)" stroke-width="6"/>${arcs}</svg>`;
+    const clamped = Math.max(0, Math.min(100, pct));
+    const dashOffset = (C * (1 - clamped / 100)).toFixed(2);
+    const tone = ctxTone(clamped);
+    const color = tone === 'fail' ? 'var(--pd-fail)' : tone === 'wait' ? 'var(--pd-wait)' : 'var(--pd-run)';
+    return `<svg width="64" height="64" viewBox="0 0 64 64" aria-hidden="true">
+      <circle cx="32" cy="32" r="${R}" fill="none" stroke="var(--pd-elevated)" stroke-width="6"/>
+      <circle cx="32" cy="32" r="${R}" fill="none" stroke="${color}" stroke-width="6" stroke-linecap="round"
+        stroke-dasharray="${C.toFixed(2)}" stroke-dashoffset="${dashOffset}" transform="rotate(-90 32 32)" style="transition:stroke-dashoffset 280ms ease"/>
+    </svg>`;
   }
 
   function renderInspector() {
@@ -979,9 +1030,9 @@
 
     const a = current();
     const u = a.usage || {};
+    const ctx = a.context || { used: u.latest ?? 0, window: null, compactAt: null, pct: null };
     const sum = (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
     const denom = Math.max(1, sum);
-    const cachePct = sum > 0 && u.cacheRead ? `${Math.round(100 * u.cacheRead / sum)}%` : '—';
     const sparkSamples = sparkMap.get(a.id)?.samples || [0, 0, 0, 0, 0, 0];
     const latestRate = sparkSamples[sparkSamples.length - 1] || 0;
 
@@ -995,22 +1046,34 @@
     const elSec = elapsedFor(a);
     const startedStr = a.startedAt ? new Date(toMs(a.startedAt)).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
     const copySvg = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.4"/><path d="M10.5 5.5V4.2A1.2 1.2 0 0 0 9.3 3H4.2A1.2 1.2 0 0 0 3 4.2v5.1a1.2 1.2 0 0 0 1.2 1.2h1.3"/></svg>';
+    const ctxCompactSub = ctx.compactAt ? `<div class="ring-sub mono">${esc(tr('compactAt'))} ${fmtCompact(ctx.compactAt)}</div>` : '';
+    const ctxRingMain = ctx.window ? fmtCompact(ctx.used) : fmt(ctx.used);
+    const ctxRingSub = ctx.window ? `/ ${fmtCompact(ctx.window)}` : '';
 
     inspector.innerHTML = `
       <div class="inspector-section">
         <div class="inspector-head">
-          <span class="inspector-title">${esc(tr('tokenUsage'))}</span>
+          <span class="inspector-title">${esc(tr('contextTitle'))}</span>
           <button id="inspectorClose" class="inspector-close" type="button" aria-label="Close">×</button>
         </div>
-        <div class="ring-card">
+        <div class="ring-card" title="${esc(ctxTitle(ctx))}">
           <div class="ring-wrap">
-            ${buildDonutSvg(segments, sum)}
-            <div class="ring-center">${esc(cachePct)}<small>${esc(tr('cacheHit'))}</small></div>
+            ${buildContextRingSvg(ctx.pct)}
+            <div class="ring-center">${esc(fmtPct(ctx.pct))}</div>
           </div>
           <div class="ring-meta">
-            <div class="ring-total">${fmt(u.total)}</div>
-            <div class="ring-sub mono">${u.cost == null ? '—' : '$' + Number(u.cost).toFixed(4)}</div>
+            <div class="ring-total">${esc(ctxRingMain)}</div>
+            ${ctxRingSub ? `<div class="ring-sub mono">${esc(ctxRingSub)}</div>` : ''}
+            ${ctxCompactSub}
           </div>
+        </div>
+
+        <div class="inspector-head" style="margin-bottom:6px">
+          <span class="inspector-title">${esc(tr('tokenUsage'))}</span>
+        </div>
+        <div class="tok-summary-row">
+          <span class="tok-summary-total">${fmt(u.total)}</span>
+          <span class="tok-summary-cost">${u.cost == null ? '—' : '$' + Number(u.cost).toFixed(4)}</span>
         </div>
 
         <div class="spark-card">
@@ -1576,6 +1639,7 @@
           `${a.id} · ${a.title || a.id}`,
           `${stateLabel(a.state)} | ${a.model || '—'}${elSec != null ? ` | ${fmtElapsed(elSec)}` : ''}`,
           ...(a.pwd ? [`pwd ${a.pwd}`] : []),
+          ...(a.context && (a.context.window || a.context.used) ? [`context ${ctxTitle(a.context)}`] : []),
           `tokens ${fmt(u.total)} (in ${fmt(u.input)}, out ${fmt(u.output)}, cacheR ${fmt(u.cacheRead)}, cacheW ${fmt(u.cacheWrite)}) | ${u.cost == null ? '—' : '$' + Number(u.cost).toFixed(4)}`
         ].join('\n');
         copyText(summary, tr('copied'));
