@@ -146,11 +146,14 @@
       toastStopped: id => `已停止 ${id}`,
       toastLiveOn: '实时流已开启',
       toastLiveOff: '实时流已暂停',
+      toastPausedSwitch: '实时流已暂停，恢复后可切换会话',
+      frozenBadge: '已冻结',
       toastErrPrefix: '请核对状态：',
       lightLabel: '浅色',
       darkLabel: '深色',
       langToggle: 'EN',
-      done: 'ok'
+      done: 'ok',
+      toolError: 'error'
     },
     en: {
       live: 'LIVE',
@@ -224,11 +227,14 @@
       toastStopped: id => `Stopped ${id}`,
       toastLiveOn: 'Live on',
       toastLiveOff: 'Live paused',
+      toastPausedSwitch: 'Live paused — resume to switch agents',
+      frozenBadge: 'Frozen',
       toastErrPrefix: 'Verify status: ',
       lightLabel: 'Light',
       darkLabel: 'Dark',
       langToggle: '中文',
-      done: 'ok'
+      done: 'ok',
+      toolError: 'error'
     }
   };
 
@@ -254,7 +260,7 @@
   let statusFilter = 'all';
   let searchQuery = '';
   let inspectorOpen = true;
-  let busy = false;
+  let pendingTasks = new Set();
   let manual = false;
   let drafts = new Map();
   let confirmAction = null;
@@ -270,6 +276,8 @@
   const tr = key => I18N[lang][key];
   const stateLabel = idx => STATE_LABELS[lang][idx] ?? '';
   const current = () => data ? (data.agents.find(a => a.id === data.selected) || data.agents[0]) : null;
+  const draftKey = a => a ? String(a.conversationId ?? a.id) : '';
+  const isBusyFor = a => Boolean(a && pendingTasks.has(draftKey(a)));
   const elapsedFor = a => {
     const start = toMs(a?.startedAt ?? a?.since);
     if (start == null) return null;
@@ -494,42 +502,55 @@
   function groupMessages(messages) {
     const list = messages || [];
     const grouped = [];
+    const byCallId = new Map();
     for (let i = 0; i < list.length; i++) {
       const m = list[i];
       if (m.role === 'toolCall') {
-        const next = list[i + 1];
-        if (next && next.role === 'toolResult' && (!m.name || !next.name || m.name === next.name)) {
-          grouped.push({
-            id: m.id,
-            role: 'tool',
-            name: m.name || next.name || 'tool',
-            cmd: summarizeToolPreview(m.name, m.text),
-            args: m.text,
-            output: next.text,
-            time: m.time || next.time
-          });
-          i += 1;
-        } else {
-          grouped.push({
-            id: m.id,
-            role: 'tool',
-            name: m.name || 'tool',
-            cmd: summarizeToolPreview(m.name, m.text),
-            args: m.text,
-            output: null,
-            time: m.time
-          });
-        }
-      } else if (m.role === 'toolResult') {
-        grouped.push({
+        const entry = {
           id: m.id,
+          toolCallId: m.toolCallId || null,
           role: 'tool',
           name: m.name || 'tool',
           cmd: summarizeToolPreview(m.name, m.text),
-          args: null,
-          output: m.text,
+          args: m.text,
+          output: null,
+          isError: false,
           time: m.time
-        });
+        };
+        if (m.toolCallId) {
+          byCallId.set(m.toolCallId, entry);
+          grouped.push(entry);
+        } else {
+          const next = list[i + 1];
+          if (next && next.role === 'toolResult' && !next.toolCallId && (!m.name || !next.name || m.name === next.name)) {
+            entry.name = m.name || next.name || 'tool';
+            entry.output = next.text;
+            entry.isError = Boolean(next.isError);
+            entry.time = m.time || next.time;
+            i += 1;
+          }
+          grouped.push(entry);
+        }
+      } else if (m.role === 'toolResult') {
+        const matched = m.toolCallId ? byCallId.get(m.toolCallId) : null;
+        if (matched) {
+          matched.name = matched.name || m.name || 'tool';
+          matched.output = matched.output == null ? m.text : (m.text ? matched.output + '\n' + m.text : matched.output);
+          matched.isError = matched.isError || Boolean(m.isError);
+          if (!matched.time) matched.time = m.time;
+        } else {
+          grouped.push({
+            id: m.id,
+            toolCallId: m.toolCallId || null,
+            role: 'tool',
+            name: m.name || 'tool',
+            cmd: summarizeToolPreview(m.name, m.text),
+            args: null,
+            output: m.text,
+            isError: Boolean(m.isError),
+            time: m.time
+          });
+        }
       } else {
         grouped.push(m);
       }
@@ -651,7 +672,8 @@
             ? `<div class="ctx-track" title="${esc(ctxTitle(a.context))}"><div class="ctx-fill tone-${tone}" style="width:${pct}%"></div></div>`
             : `<div class="weight-track"><div class="weight-fill" style="width:${pct}%"></div></div>`;
           const pwdLine = a.pwd ? `<div class="agent-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
-          return `<button class="agent-item state-${sk} ${isActive ? 'active' : ''}" data-agent="${esc(a.id)}" type="button">
+          const frozenOther = !liveEnabled && !isActive;
+          return `<button class="agent-item state-${sk} ${isActive ? 'active' : ''} ${frozenOther ? 'is-frozen' : ''}" data-agent="${esc(a.id)}" ${frozenOther ? `aria-disabled="true" title="${esc(tr('toastPausedSwitch'))}"` : ''} type="button">
             <div class="agent-top">
               <div class="agent-id-group">
                 ${indicator}
@@ -707,6 +729,7 @@
       ? `<button id="toggleToolsBtn" class="icon-btn" type="button" title="${esc(allOpen ? tr('collapseAll') : tr('expandAll'))}" aria-label="${esc(allOpen ? tr('collapseAll') : tr('expandAll'))}">${foldIcon}</button>`
       : '';
 
+    const sending = isBusyFor(a);
     let actionsHtml = '';
     if (can && !manual) {
       actionsHtml = `<button id="takeControlBtn" class="btn-primary" type="button">${esc(tr('control'))}</button>`;
@@ -714,14 +737,15 @@
       const intConfirm = confirmAction && confirmAction.id === a.id && confirmAction.action === 'interrupt';
       const stopConfirm = confirmAction && confirmAction.id === a.id && confirmAction.action === 'stop';
       actionsHtml = `
-        ${a.state === 0 ? `<button id="interruptBtn" class="btn-warn ${intConfirm ? 'confirming' : ''}" type="button">${esc(intConfirm ? tr('confirmInterrupt') : tr('interrupt'))}</button>` : ''}
-        <button id="stopBtn" class="btn-danger ${stopConfirm ? 'confirming' : ''}" type="button">${esc(stopConfirm ? tr('confirmStop') : tr('stop'))}</button>
+        ${a.state === 0 ? `<button id="interruptBtn" class="btn-warn ${intConfirm ? 'confirming' : ''}" type="button" ${sending ? 'disabled' : ''}>${esc(intConfirm ? tr('confirmInterrupt') : tr('interrupt'))}</button>` : ''}
+        <button id="stopBtn" class="btn-danger ${stopConfirm ? 'confirming' : ''}" type="button" ${sending ? 'disabled' : ''}>${esc(stopConfirm ? tr('confirmStop') : tr('stop'))}</button>
         <button id="exitControlBtn" class="btn-ghost" type="button">${esc(tr('exitControl'))}</button>
       `;
     }
 
     const sk = STATE_KEYS[a.state] || 'idle';
     const pillDot = a.state === 0 ? eqHtml(!liveEnabled) : `<span class="dot dot-${sk}"></span>`;
+    const frozenPill = !liveEnabled ? `<span class="frozen-pill" title="${esc(tr('toastPausedSwitch'))}">${esc(tr('frozenBadge'))}</span>` : '';
     const ctxText = ctxCompactText(a.context);
     const ctxBadge = ctxText
       ? `<span class="session-ctx ${a.context?.pct != null ? 'tone-' + ctxTone(a.context.pct) : ''}" title="${esc(ctxTitle(a.context))}">${esc(ctxText)}</span>`
@@ -733,6 +757,7 @@
         <span class="session-id-chip">${esc(a.id)}</span>
         <span class="session-title">${esc(a.title || a.id)}</span>
         <span class="status-pill s-${a.state}">${pillDot}${esc(stateLabel(a.state))}</span>
+        ${frozenPill}
         <span class="session-model mono">${esc(a.model || '')}</span>
         ${ctxBadge}
         ${pwdPill}
@@ -746,7 +771,8 @@
     const key = String(m.name || 'bash').toLowerCase();
     const icon = TOOL_ICONS[key] || TOOL_ICONS.bash;
     const chevron = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>';
-    const statusLabel = m.output != null ? tr('done') : '';
+    const statusLabel = m.output != null ? (m.isError ? tr('toolError') : tr('done')) : '';
+    const statusClass = m.isError ? 'err' : 'ok';
     const argsSection = m.args != null
       ? `<div class="tool-section"><div class="tool-section-head"><span>${esc(tr('callArgs'))}</span><button class="copy-btn" data-copy="${esc(m.args)}" type="button">${esc(tr('copy'))}</button></div><pre class="tool-pre">${esc(m.args)}</pre></div>`
       : '';
@@ -755,13 +781,13 @@
       : '';
 
     return `<div class="entry entry-tool-wrap" data-entry-id="${esc(m.id)}">
-      <details id="m${esc(m.id)}" class="tool-card" data-tool-id="${esc(m.id)}" ${isOpen ? 'open' : ''}>
+      <details id="m${esc(m.id)}" class="tool-card ${m.isError ? 'is-error' : ''}" data-tool-id="${esc(m.id)}" ${isOpen ? 'open' : ''}>
         <summary>
           <span class="tool-chevron" aria-hidden="true">${chevron}</span>
           <span class="tool-icon" aria-hidden="true">${icon}</span>
           <span class="tool-badge">${esc(m.name || 'tool')}</span>
           <span class="tool-cmd">${esc(m.cmd)}</span>
-          ${statusLabel ? `<span class="tool-status ok">${esc(statusLabel)}</span>` : ''}
+          ${statusLabel ? `<span class="tool-status ${statusClass}">${esc(statusLabel)}</span>` : ''}
         </summary>
         <div class="tool-body">${argsSection}${outSection}</div>
       </details>
@@ -839,51 +865,123 @@
     if (!isTopo || !data) return;
 
     const agents = data.agents;
-    const children = agents.slice(1);
-    const rowsCount = Math.max(1, Math.ceil(children.length / 2));
-    const W = 800;
-    const rowGap = 156;
-    const firstRowY = 260;
-    const H = Math.max(430, firstRowY + (rowsCount - 1) * rowGap + 140);
-    const rootPos = { x: W / 2, y: 88 };
-    const leftX = 196;
-    const rightX = W - 196;
-    const halfNodeW = 106;
-    const positions = { Main: rootPos };
+    if (!agents.length) {
+      topologyView.innerHTML = '';
+      return;
+    }
 
-    children.forEach((c, idx) => {
-      const row = Math.floor(idx / 2);
-      const isOddLast = idx === children.length - 1 && children.length % 2 === 1;
-      const side = isOddLast ? 'center' : (idx % 2 === 0 ? 'left' : 'right');
-      const x = side === 'center' ? W / 2 : side === 'left' ? leftX : rightX;
-      positions[c.id] = { x, y: firstRowY + row * rowGap, side };
-    });
+    const byId = new Map(agents.map(a => [a.id, a]));
+    const root = byId.get('Main') || agents[0];
+    const parentOf = new Map();
+    for (const a of agents) {
+      if (a.id === root.id) continue;
+      const candidate = a.parent && byId.has(a.parent) && a.parent !== a.id ? a.parent : root.id;
+      parentOf.set(a.id, candidate);
+    }
+    for (const a of agents) {
+      if (a.id === root.id) continue;
+      const seen = new Set([a.id]);
+      let cur = parentOf.get(a.id);
+      while (cur && cur !== root.id) {
+        if (seen.has(cur)) {
+          parentOf.set(a.id, root.id);
+          break;
+        }
+        seen.add(cur);
+        cur = parentOf.get(cur);
+      }
+    }
+
+    const childrenOf = new Map(agents.map(a => [a.id, []]));
+    for (const a of agents) {
+      if (a.id === root.id) continue;
+      childrenOf.get(parentOf.get(a.id)).push(a);
+    }
+
+    const spanOf = new Map();
+    const depthOf = new Map();
+    let maxDepth = 0;
+    const measure = (id, depth) => {
+      depthOf.set(id, depth);
+      if (depth > maxDepth) maxDepth = depth;
+      const kids = childrenOf.get(id) || [];
+      if (!kids.length) {
+        spanOf.set(id, 1);
+        return 1;
+      }
+      let total = 0;
+      for (const k of kids) total += measure(k.id, depth + 1);
+      spanOf.set(id, total);
+      return total;
+    };
+
+    const totalUnits = Math.max(1, measure(root.id, 0));
+    const slotW = 248;
+    const padX = 24;
+    const W = Math.max(800, totalUnits * slotW + padX * 2);
+    const topY = 92;
+    const levelGap = 176;
+    const bottomPad = 112;
+    const H = Math.max(430, topY + maxDepth * levelGap + bottomPad);
+    const positions = {};
+
+    const place = (id, leftX, rightX) => {
+      const depth = depthOf.get(id) || 0;
+      positions[id] = { x: (leftX + rightX) / 2, y: topY + depth * levelGap, depth };
+      const kids = childrenOf.get(id) || [];
+      if (!kids.length) return;
+      const totalSpan = kids.reduce((acc, k) => acc + (spanOf.get(k.id) || 1), 0);
+      let cursor = leftX;
+      for (const k of kids) {
+        const w = (rightX - leftX) * ((spanOf.get(k.id) || 1) / totalSpan);
+        place(k.id, cursor, cursor + w);
+        cursor += w;
+      }
+    };
+    place(root.id, padX, W - padX);
+
+    const ancestorEdges = new Set();
+    const markAncestors = id => {
+      let cur = id;
+      while (cur && parentOf.has(cur)) {
+        const p = parentOf.get(cur);
+        ancestorEdges.add(`${p}->${cur}`);
+        cur = p;
+      }
+    };
+    if (hoveredTopoId) markAncestors(hoveredTopoId);
+    if (data.selected) markAncestors(data.selected);
 
     let edgesSvg = '';
-    for (const c of children) {
-      const dst = positions[c.id];
-      const startY = rootPos.y + 62;
+    for (const a of agents) {
+      if (a.id === root.id) continue;
+      const pId = parentOf.get(a.id);
+      const src = positions[pId];
+      const dst = positions[a.id];
+      if (!src || !dst) continue;
+      const startX = src.x;
+      const startY = src.y + 62;
+      const endX = dst.x;
+      const endY = dst.y - 62;
       let d;
-      if (dst.side === 'center') {
-        d = `M ${rootPos.x} ${startY} L ${dst.x} ${dst.y - 62}`;
+      if (Math.abs(startX - endX) < 1) {
+        d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${endX.toFixed(1)} ${endY.toFixed(1)}`;
       } else {
-        const endX = dst.side === 'left' ? dst.x + halfNodeW : dst.x - halfNodeW;
-        const turnR = 22;
-        const dir = dst.side === 'left' ? -1 : 1;
-        const kneeY = dst.y - turnR;
-        d = `M ${rootPos.x} ${startY} L ${rootPos.x} ${kneeY} Q ${rootPos.x} ${dst.y} ${rootPos.x + dir * turnR} ${dst.y} L ${endX} ${dst.y}`;
+        const midY = (startY + endY) / 2;
+        d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${startX.toFixed(1)} ${midY.toFixed(1)}, ${endX.toFixed(1)} ${midY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
       }
-      const hi = hoveredTopoId === c.id || data.selected === c.id || hoveredTopoId === 'Main';
-      edgesSvg += `<path class="topo-edge ${hi ? 'active-path' : ''}" d="${d}"/>`;
-      if (c.state === 0) {
-        edgesSvg += `<path class="topo-edge-flow ${liveEnabled ? '' : 'paused'}" d="${d}"/>`;
+      const hi = ancestorEdges.has(`${pId}->${a.id}`) || hoveredTopoId === pId;
+      edgesSvg += `<path class="topo-edge ${hi ? 'active-path' : ''}" data-edge-from="${esc(pId)}" data-edge-to="${esc(a.id)}" d="${d}"/>`;
+      if (a.state === 0) {
+        edgesSvg += `<path class="topo-edge-flow ${liveEnabled ? '' : 'paused'}" data-edge-from="${esc(pId)}" data-edge-to="${esc(a.id)}" d="${d}"/>`;
       }
     }
 
     const nodeHtml = a => {
       const p = positions[a.id];
-      const isRoot = a.id === 'Main';
+      const isRoot = a.id === root.id;
       const isSel = a.id === data.selected;
+      const frozenOther = !liveEnabled && !isSel;
       const sk = STATE_KEYS[a.state] || 'idle';
       const indicator = a.state === 0 ? eqHtml(!liveEnabled) : `<span class="dot dot-${sk}"></span>`;
       const elSec = a.state === 0 ? elapsedFor(a) : null;
@@ -903,7 +1001,7 @@
           </div>`
         : '';
       const pwdRow = a.pwd ? `<div class="topo-node-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
-      return `<button class="topo-node ${isRoot ? 'is-root' : ''} ${isSel ? 'selected' : ''}" data-topo-id="${esc(a.id)}" style="left:${(p.x / W * 100).toFixed(2)}%;top:${(p.y / H * 100).toFixed(2)}%" type="button">
+      return `<button class="topo-node ${isRoot ? 'is-root' : ''} ${isSel ? 'selected' : ''} ${frozenOther ? 'is-frozen' : ''}" data-topo-id="${esc(a.id)}" ${frozenOther ? `aria-disabled="true" title="${esc(tr('toastPausedSwitch'))}"` : ''} style="left:${(p.x / W * 100).toFixed(2)}%;top:${(p.y / H * 100).toFixed(2)}%" type="button">
         <div class="topo-node-top">
           <div class="agent-id-group">${indicator}<span class="id-tag">${esc(a.id)}</span></div>
           ${right}
@@ -918,8 +1016,12 @@
       </button>`;
     };
 
+    const canvasStyle = W > 800
+      ? `height:${H}px;width:${W}px;min-width:${W}px;max-width:none`
+      : `height:${H}px`;
+
     topologyView.innerHTML = `
-      <div class="topo-canvas" style="height:${H}px">
+      <div class="topo-canvas" style="${canvasStyle}">
         <svg class="topo-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${edgesSvg}</svg>
         ${agents.map(nodeHtml).join('')}
         <button id="openTimelineBtn" class="btn-outline topo-float-btn" type="button">${esc(tr('openTimeline'))}</button>
@@ -948,23 +1050,35 @@
     }
 
     const existingTa = $('composerTextarea');
-    const wasFocused = typeof document !== 'undefined' && document.activeElement === existingTa;
-    const draftVal = drafts.get(a.id) || '';
+    const mountedTa = existingTa && (typeof composerWrap.contains === 'function'
+      ? composerWrap.contains(existingTa)
+      : String(composerWrap.innerHTML || '').includes('composerTextarea'))
+      ? existingTa
+      : null;
+    const wasFocused = typeof document !== 'undefined' && document.activeElement === mountedTa;
+    const cid = draftKey(a);
+    const sending = pendingTasks.has(cid);
+    const draftVal = drafts.get(cid) || '';
 
-    if (!existingTa || existingTa.dataset?.agentId !== a.id) {
+    if (!mountedTa || mountedTa.dataset?.cid !== cid || mountedTa.dataset?.agentId !== a.id) {
       composerWrap.innerHTML = `
         <div class="composer-inner">
           <div class="composer-box control-engaged">
             <div class="energy-beam"></div>
-            <textarea id="composerTextarea" class="composer-textarea" data-agent-id="${esc(a.id)}" placeholder="${esc(tr('composerPlaceholder')(a.id))}" ${busy ? 'disabled' : ''}></textarea>
+            <textarea id="composerTextarea" class="composer-textarea" data-agent-id="${esc(a.id)}" data-cid="${esc(cid)}" placeholder="${esc(tr('composerPlaceholder')(a.id))}" ${sending ? 'disabled' : ''}></textarea>
             <div class="composer-footer">
-              <button id="sendBtn" class="btn-primary" type="button" ${busy ? 'disabled' : ''}>${esc(tr('send'))} <span class="btn-key">⌘↵</span></button>
+              <button id="sendBtn" class="btn-primary" type="button" ${sending ? 'disabled' : ''}>${esc(tr('send'))} <span class="btn-key">⌘↵</span></button>
             </div>
           </div>
         </div>`;
       const ta = $('composerTextarea');
       if (ta) {
+        if (ta.dataset) {
+          ta.dataset.agentId = a.id;
+          ta.dataset.cid = cid;
+        }
         ta.value = draftVal;
+        ta.disabled = sending;
         if (ta.style) {
           ta.style.height = 'auto';
           if (ta.scrollHeight) ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
@@ -972,11 +1086,11 @@
         if (wasFocused) ta.focus?.();
       }
     } else {
-      existingTa.placeholder = tr('composerPlaceholder')(a.id);
-      existingTa.disabled = busy;
+      mountedTa.placeholder = tr('composerPlaceholder')(a.id);
+      mountedTa.disabled = sending;
       const sendEl = $('sendBtn');
       if (sendEl) {
-        sendEl.disabled = busy;
+        sendEl.disabled = sending;
         sendEl.innerHTML = `${esc(tr('send'))} <span class="btn-key">⌘↵</span>`;
       }
     }
@@ -1136,15 +1250,30 @@
     renderTopbar();
   }
 
+  function selectAgent(targetId) {
+    if (!targetId) return false;
+    const currentId = data?.selected || activeChild;
+    if (targetId === currentId) return true;
+    if (!liveEnabled) {
+      showToast(tr('toastPausedSwitch'), 'warn');
+      return false;
+    }
+    connect(targetId);
+    return true;
+  }
+
   async function connect(child = 'Main') {
+    if (!liveEnabled) {
+      connState = 'paused';
+      if (data?.selected && child !== data.selected) {
+        showToast(tr('toastPausedSwitch'), 'warn');
+      }
+      draw();
+      return;
+    }
     activeChild = child;
     clearTimeout(retryTimer);
     stream?.abort();
-    if (!liveEnabled) {
-      connState = 'paused';
-      renderTopbar();
-      return;
-    }
 
     const controller = stream = new AbortController();
     const switching = !data || data.selected !== child;
@@ -1203,47 +1332,51 @@
   }
 
   async function sendTask(action) {
-    if (!manual || busy || !data) return;
     const a = current();
+    if (!manual || !data || !a) return;
+    const targetId = a.id;
+    const targetCid = draftKey(a);
+    if (pendingTasks.has(targetCid)) return;
     const ta = $('composerTextarea');
-    const message = ta ? ta.value : (drafts.get(a.id) || '');
+    const message = (ta && ta.dataset?.cid === targetCid) ? ta.value : (drafts.get(targetCid) || '');
     if (action === 'send' && !message.trim()) return;
 
-    busy = true;
+    pendingTasks.add(targetCid);
     draw();
     try {
       const r = await fetch('/task', {
         method: 'POST',
         headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ child: a.id, cid: a.conversationId, action, message })
+        body: JSON.stringify({ child: targetId, cid: a.conversationId, action, message })
       });
       const text = await r.text();
       if (!r.ok) throw Error(text || ('HTTP ' + r.status));
       if (action === 'send') {
-        drafts.delete(a.id);
+        drafts.delete(targetCid);
         const curTa = $('composerTextarea');
-        if (curTa) {
+        const stillSame = draftKey(current()) === targetCid;
+        if (stillSame && curTa && curTa.dataset?.cid === targetCid) {
           curTa.value = '';
           if (curTa.style) curTa.style.height = 'auto';
         }
         showToast(tr('toastSent')(), 'ok');
       } else if (action === 'interrupt') {
-        showToast(tr('toastInterrupted')(a.id), 'warn');
+        showToast(tr('toastInterrupted')(targetId), 'warn');
       } else if (action === 'stop') {
-        manual = false;
-        showToast(tr('toastStopped')(a.id), 'err');
+        if (draftKey(current()) === targetCid) manual = false;
+        showToast(tr('toastStopped')(targetId), 'err');
       }
     } catch (e) {
       showToast(tr('toastErrPrefix') + (e.message || e), 'err');
     } finally {
-      busy = false;
+      pendingTasks.delete(targetCid);
       draw();
     }
   }
 
   function armOrRunDestructive(action) {
     const a = current();
-    if (!a || !manual || busy) return;
+    if (!a || !manual || isBusyFor(a)) return;
     if (confirmAction && confirmAction.id === a.id && confirmAction.action === action) {
       clearConfirm();
       sendTask(action);
@@ -1273,18 +1406,23 @@
     if (!paletteList || !paletteInput) return;
     const q = (paletteInput.value || '').trim().toLowerCase();
     const agents = data ? data.agents : [];
+    const currentId = data?.selected || activeChild;
     const agentEntries = agents
       .filter(a => !q || [a.id, a.title, a.model, a.pwd].join(' ').toLowerCase().includes(q))
-      .map(a => ({
-        group: 'agents',
-        title: `${a.id} · ${a.title || a.id}`,
-        tag: stateLabel(a.state),
-        dot: STATE_KEYS[a.state] || 'idle',
-        run: () => {
-          closePalette();
-          if (a.id !== activeChild) connect(a.id);
-        }
-      }));
+      .map(a => {
+        const frozenOther = !liveEnabled && a.id !== currentId;
+        return {
+          group: 'agents',
+          title: `${a.id} · ${a.title || a.id}`,
+          tag: frozenOther ? tr('frozenBadge') : stateLabel(a.state),
+          dot: STATE_KEYS[a.state] || 'idle',
+          frozen: frozenOther,
+          run: () => {
+            closePalette();
+            selectAgent(a.id);
+          }
+        };
+      });
 
     const a = current();
     const can = Boolean(data && data.writable && a && a.id !== 'Main' && a.state !== 4);
@@ -1334,7 +1472,7 @@
           html += `<div class="palette-group-label">${esc(item.group === 'agents' ? tr('cmdAgents') : tr('cmdActions'))}</div>`;
         }
         const dot = item.dot ? `<span class="dot dot-${item.dot}"></span>` : '';
-        html += `<button class="palette-item ${idx === paletteIndex ? 'active' : ''}" data-pidx="${idx}" type="button">
+        html += `<button class="palette-item ${idx === paletteIndex ? 'active' : ''} ${item.frozen ? 'is-frozen' : ''}" data-pidx="${idx}" ${item.frozen ? 'aria-disabled="true"' : ''} type="button">
           <span class="palette-item-left">${dot}<span>${esc(item.title)}</span></span>
           ${item.tag ? `<span class="palette-item-tag">${esc(item.tag)}</span>` : ''}
         </button>`;
@@ -1368,6 +1506,7 @@
       clearTimeout(retryTimer);
       stream?.abort();
       connState = 'paused';
+      if (data?.selected) activeChild = data.selected;
       showToast(tr('toastLiveOff'), 'warn');
       draw();
     }
@@ -1516,10 +1655,9 @@
   if (agentList) {
     agentList.onclick = e => {
       const btn = e.target?.closest?.('[data-agent]');
-      if (!btn || busy) return;
+      if (!btn) return;
       closeDrawers();
-      const targetId = btn.dataset.agent;
-      if (targetId && targetId !== activeChild) connect(targetId);
+      selectAgent(btn.dataset.agent);
     };
   }
 
@@ -1532,19 +1670,18 @@
         return;
       }
       const node = e.target?.closest?.('[data-topo-id]');
-      if (!node || busy) return;
-      const targetId = node.dataset.topoId;
-      if (targetId && targetId !== activeChild) connect(targetId);
+      if (!node) return;
+      selectAgent(node.dataset.topoId);
     };
     if (topologyView.addEventListener) {
       topologyView.addEventListener('dblclick', e => {
         const node = e.target?.closest?.('[data-topo-id]');
-        if (!node || busy) return;
+        if (!node) return;
+        const targetId = node.dataset.topoId;
+        if (!selectAgent(targetId)) return;
         viewMode = 'timeline';
         lastFeedKey = '';
-        const targetId = node.dataset.topoId;
-        if (targetId && targetId !== activeChild) connect(targetId);
-        else draw();
+        draw();
       });
       topologyView.addEventListener('pointerover', e => {
         const node = e.target?.closest?.('[data-topo-id]');
@@ -1591,7 +1728,8 @@
     composerWrap.oninput = e => {
       const ta = e.target;
       if (!ta || ta.id !== 'composerTextarea' || !data) return;
-      drafts.set(data.selected, ta.value);
+      const cid = ta.dataset?.cid || draftKey(current());
+      if (cid) drafts.set(cid, ta.value);
       if (ta.style) {
         ta.style.height = 'auto';
         if (ta.scrollHeight) ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';

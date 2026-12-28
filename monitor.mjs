@@ -118,44 +118,85 @@ function lookupContextWindow(model){
 }
 const usage=new Map()
 const pwds=new Map()
-const scan=db.prepare("SELECT id,conversation_id AS cid,json_extract(record,'$.model[0].usage') AS u,json_extract(record,'$.model[0].content') AS c FROM pi_entries WHERE id>? ORDER BY id")
+const scan=db.prepare("SELECT id,conversation_id AS cid,record FROM pi_entries WHERE id>? ORDER BY id")
 let last=0
+function parseRecordMessages(record){
+ if(typeof record!=='string')return []
+ try{
+  const parsed=JSON.parse(record)
+  if(!Array.isArray(parsed?.model))return []
+  return parsed.model.filter(m=>m&&typeof m==='object')
+ }catch{
+  return []
+ }
+}
+function normalizeContentParts(content){
+ if(Array.isArray(content))return content
+ if(typeof content==='string')return [{type:'text',text:content}]
+ if(content&&typeof content==='object')return [content]
+ return []
+}
+function truncateText(text){
+ return text.length>6000?text.slice(0,3000)+'\n…\n'+text.slice(-3000):text
+}
 function update(){
  for(const r of scan.iterate(last)){
  const k=String(r.cid)
- if(r.u){
- const u=JSON.parse(r.u)
- const a=usage.get(k)??{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}
- for(const field of ['input','output','cacheRead','cacheWrite'])a[field]+=u[field]||0
- const stepTokens=u.totalTokens??((u.input||0)+(u.output||0)+(u.cacheRead||0)+(u.cacheWrite||0))
- if(stepTokens>0)a.latest=stepTokens
- a.total+=stepTokens
- if(u.cost?.total!=null)a.cost=(a.cost||0)+u.cost.total
- usage.set(k,a)
- }
- if(r.c){
- const content=JSON.parse(r.c)
- if(Array.isArray(content)){
-  for(const p of content){
-   if(p?.type!=='toolCall')continue
+ for(const msg of parseRecordMessages(r.record)){
+  const u=msg.usage
+  if(u&&typeof u==='object'){
+   const a=usage.get(k)??{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}
+   for(const field of ['input','output','cacheRead','cacheWrite'])a[field]+=u[field]||0
+   const stepTokens=u.totalTokens??((u.input||0)+(u.output||0)+(u.cacheRead||0)+(u.cacheWrite||0))
+   if(stepTokens>0)a.latest=stepTokens
+   a.total+=stepTokens
+   if(u.cost?.total!=null)a.cost=(a.cost||0)+u.cost.total
+   usage.set(k,a)
+  }
+  for(const p of normalizeContentParts(msg.content)){
+   if(!p||typeof p!=='object'||p.type!=='toolCall')continue
    const nextPwd=pwdFromToolCall(p.name,p.arguments,defaultWorkspace)
    if(nextPwd)pwds.set(k,nextPwd)
   }
  }
- }
  last=r.id
  }
 }
-const history=db.prepare("SELECT id,json_extract(record,'$.model[0]') AS m FROM pi_entries WHERE conversation_id=? ORDER BY id DESC LIMIT 80")
+const history=db.prepare("SELECT id,record FROM pi_entries WHERE conversation_id=? ORDER BY id DESC LIMIT 80")
 function messages(cid){
- return history.all(cid).reverse().flatMap(({id,m})=>{
- const msg=JSON.parse(m)
- if(!msg)return []
- const parts=Array.isArray(msg.content)?msg.content:[{type:'text',text:msg.content}]
- return parts.flatMap((p,i)=>{
- const call=p?.type==='toolCall'
- const text=call?JSON.stringify(p.arguments,null,2):p?.type==='text'?p.text:null
- return typeof text==='string'&&text?[{id:id+'-'+i,role:call?'toolCall':msg.role,name:p.name||msg.toolName,text:text.length>6000?text.slice(0,3000)+'\n…\n'+text.slice(-3000):text,time:msg.timestamp}]:[]
+ return history.all(cid).reverse().flatMap(({id,record})=>{
+ const msgs=parseRecordMessages(record)
+ return msgs.flatMap((msg,mi)=>{
+  const parts=normalizeContentParts(msg.content)
+  const idPrefix=msgs.length>1?`${id}-${mi}`:String(id)
+  if(msg.role==='toolResult'){
+   const chunks=parts
+    .map(p=>typeof p==='string'?p:(p?.type==='text'&&typeof p.text==='string'?p.text:null))
+    .filter(t=>t!==null)
+   const raw=chunks.join('\n')
+   const partCallId=parts.find(p=>p&&typeof p==='object'&&(p.toolCallId||p.id))
+   const toolCallId=msg.toolCallId||partCallId?.toolCallId||partCallId?.id||undefined
+   if(!raw&&!toolCallId&&typeof msg.isError!=='boolean')return []
+   const out={id:idPrefix+'-0',role:'toolResult',name:msg.toolName,text:truncateText(raw),time:msg.timestamp}
+   if(toolCallId)out.toolCallId=toolCallId
+   if(typeof msg.isError==='boolean')out.isError=msg.isError
+   return [out]
+  }
+  return parts.flatMap((p,i)=>{
+   if(typeof p==='string'){
+    return p?[{id:idPrefix+'-'+i,role:msg.role,name:msg.toolName,text:truncateText(p),time:msg.timestamp}]:[]
+   }
+   if(!p||typeof p!=='object')return []
+   const call=p.type==='toolCall'
+   const text=call?JSON.stringify(p.arguments??{},null,2):p.type==='text'?p.text:null
+   if(typeof text!=='string'||(!call&&!text))return []
+   const out={id:idPrefix+'-'+i,role:call?'toolCall':msg.role,name:p.name||msg.toolName,text:truncateText(text),time:msg.timestamp}
+   if(call){
+    const toolCallId=p.id||p.toolCallId
+    if(toolCallId)out.toolCallId=toolCallId
+   }
+   return [out]
+  })
  })
  })
 }
