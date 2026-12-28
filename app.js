@@ -272,6 +272,13 @@
     const end = a?.endedAt ? toMs(a.endedAt) : a?.stoppedAt ? toMs(a.stoppedAt) : Date.now();
     return Math.max(0, Math.floor(((end ?? Date.now()) - start) / 1000));
   };
+  const shortPath = p => {
+    if (!p) return '—';
+    const home = data?.home;
+    if (home && p === home) return '~';
+    if (home && (p.startsWith(home + '/') || p.startsWith(home + '\\'))) return '~' + p.slice(home.length);
+    return p;
+  };
 
   function eqHtml(paused = false) {
     return `<span class="eq ${paused ? 'paused' : ''}" aria-hidden="true"><i></i><i></i><i></i></span>`;
@@ -594,7 +601,7 @@
         if (statusFilter === 'fail' && a.state !== 3) return false;
       }
       if (!q) return true;
-      return [a.id, a.title, a.model].join(' ').toLowerCase().includes(q);
+      return [a.id, a.title, a.model, a.pwd].join(' ').toLowerCase().includes(q);
     });
 
     if (agentList) {
@@ -610,6 +617,7 @@
             ? `<span class="agent-timer">${fmtElapsed(elSec)}</span>`
             : `<span class="agent-tok">${fmtCompact(a.usage?.total)}</span>`;
           const pct = a.usage?.total ? Math.max(5, Math.round(100 * a.usage.total / maxTok)) : 0;
+          const pwdLine = a.pwd ? `<div class="agent-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
           return `<button class="agent-item state-${sk} ${isActive ? 'active' : ''}" data-agent="${esc(a.id)}" type="button">
             <div class="agent-top">
               <div class="agent-id-group">
@@ -623,6 +631,7 @@
               <span class="agent-model">${esc(a.model || '—')}</span>
               <span class="tnum">${fmtCompact(a.usage?.total)}</span>
             </div>
+            ${pwdLine}
             <div class="weight-track"><div class="weight-fill" style="width:${pct}%"></div></div>
           </button>`;
         }).join('');
@@ -680,6 +689,7 @@
 
     const sk = STATE_KEYS[a.state] || 'idle';
     const pillDot = a.state === 0 ? eqHtml(!liveEnabled) : `<span class="dot dot-${sk}"></span>`;
+    const pwdPill = a.pwd ? `<button id="sessionPwdBtn" class="session-pwd" type="button" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</button>` : '';
     sessionHeader.innerHTML = `
       <div class="energy-beam"></div>
       <div class="session-title-wrap">
@@ -687,6 +697,7 @@
         <span class="session-title">${esc(a.title || a.id)}</span>
         <span class="status-pill s-${a.state}">${pillDot}${esc(stateLabel(a.state))}</span>
         <span class="session-model mono">${esc(a.model || '')}</span>
+        ${pwdPill}
       </div>
       <div class="session-actions">${foldBtn}${actionsHtml}</div>
     `;
@@ -793,10 +804,10 @@
     const children = agents.slice(1);
     const rowsCount = Math.max(1, Math.ceil(children.length / 2));
     const W = 800;
-    const rowGap = 114;
-    const firstRowY = 216;
-    const H = Math.max(380, firstRowY + (rowsCount - 1) * rowGap + 116);
-    const rootPos = { x: W / 2, y: 78 };
+    const rowGap = 132;
+    const firstRowY = 232;
+    const H = Math.max(400, firstRowY + (rowsCount - 1) * rowGap + 128);
+    const rootPos = { x: W / 2, y: 80 };
     const leftX = 196;
     const rightX = W - 196;
     const halfNodeW = 106;
@@ -813,10 +824,10 @@
     let edgesSvg = '';
     for (const c of children) {
       const dst = positions[c.id];
-      const startY = rootPos.y + 39;
+      const startY = rootPos.y + 49;
       let d;
       if (dst.side === 'center') {
-        d = `M ${rootPos.x} ${startY} L ${dst.x} ${dst.y - 40}`;
+        d = `M ${rootPos.x} ${startY} L ${dst.x} ${dst.y - 51}`;
       } else {
         const endX = dst.side === 'left' ? dst.x + halfNodeW : dst.x - halfNodeW;
         const turnR = 22;
@@ -841,6 +852,7 @@
       const right = elSec != null
         ? `<span class="agent-timer">${fmtElapsed(elSec)}</span>`
         : `<span class="mono">${fmtCompact(a.usage?.total)}</span>`;
+      const pwdRow = a.pwd ? `<div class="topo-node-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
       return `<button class="topo-node ${isRoot ? 'is-root' : ''} ${isSel ? 'selected' : ''}" data-topo-id="${esc(a.id)}" style="left:${(p.x / W * 100).toFixed(2)}%;top:${(p.y / H * 100).toFixed(2)}%" type="button">
         <div class="topo-node-top">
           <div class="agent-id-group">${indicator}<span class="id-tag">${esc(a.id)}</span></div>
@@ -851,6 +863,7 @@
           <span>${esc(a.model || '—')}</span>
           <span>${esc(stateLabel(a.state))}</span>
         </div>
+        ${pwdRow}
       </button>`;
     };
 
@@ -1035,6 +1048,7 @@
           <div class="kv-row"><span class="kv-key">${esc(tr('started'))}</span><span class="kv-val mono">${esc(startedStr)}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('convId'))}</span><span class="kv-val mono">${esc(a.conversationId)}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('parent'))}</span><span class="kv-val mono">${esc(a.parent || (a.id === 'Main' ? '—' : 'Main'))}</span></div>
+          <div class="kv-row"><span class="kv-key">PWD</span><span class="kv-val mono" title="${esc(a.pwd || '')}">${esc(shortPath(a.pwd))}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('potsVer'))}</span><span class="kv-val mono">${esc(data.version || '—')}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('bot'))}</span><span class="kv-val mono">${esc(data.id || '—')}</span></div>
         </div>
@@ -1197,7 +1211,7 @@
     const q = (paletteInput.value || '').trim().toLowerCase();
     const agents = data ? data.agents : [];
     const agentEntries = agents
-      .filter(a => !q || [a.id, a.title, a.model].join(' ').toLowerCase().includes(q))
+      .filter(a => !q || [a.id, a.title, a.model, a.pwd].join(' ').toLowerCase().includes(q))
       .map(a => ({
         group: 'agents',
         title: `${a.id} · ${a.title || a.id}`,
@@ -1491,6 +1505,9 @@
         tools.forEach(m => allOpen ? openToolIds.delete(m.id) : openToolIds.add(m.id));
         feedInner?.querySelectorAll?.('details.tool-card').forEach(d => { d.open = !allOpen; });
         renderSessionHeader();
+      } else if (id === 'sessionPwdBtn') {
+        const a = current();
+        if (a?.pwd) copyText(a.pwd, tr('copied'));
       } else if (id === 'takeControlBtn' || id === 'exitControlBtn') {
         toggleControl();
       } else if (id === 'interruptBtn') {
@@ -1558,6 +1575,7 @@
         const summary = [
           `${a.id} · ${a.title || a.id}`,
           `${stateLabel(a.state)} | ${a.model || '—'}${elSec != null ? ` | ${fmtElapsed(elSec)}` : ''}`,
+          ...(a.pwd ? [`pwd ${a.pwd}`] : []),
           `tokens ${fmt(u.total)} (in ${fmt(u.input)}, out ${fmt(u.output)}, cacheR ${fmt(u.cacheRead)}, cacheW ${fmt(u.cacheWrite)}) | ${u.cost == null ? '—' : '$' + Number(u.cost).toFixed(4)}`
         ].join('\n');
         copyText(summary, tr('copied'));

@@ -765,6 +765,16 @@
       text-overflow: ellipsis;
     }
 
+    .agent-pwd {
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
+      font-size: 11px;
+      color: var(--pd-subtle);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      opacity: 0.88;
+    }
+
     .weight-track {
       height: 2px;
       border-radius: 2px;
@@ -902,6 +912,27 @@
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+
+    .session-pwd {
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
+      font-size: 11px;
+      color: var(--pd-muted);
+      background: var(--pd-surface);
+      border: 1px solid var(--pd-border);
+      padding: 2px 7px;
+      border-radius: 5px;
+      max-width: 240px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+    }
+
+    .session-pwd:hover {
+      border-color: var(--pd-border-strong);
+      color: var(--pd-text);
+      background: var(--pd-hover);
     }
 
     .session-actions {
@@ -1319,6 +1350,7 @@
     .topo-node-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 4px; }
     .topo-node-title { font-size: 12px; font-weight: 500; color: var(--pd-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 5px; }
     .topo-node-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--pd-subtle); font-variant-numeric: tabular-nums; }
+    .topo-node-pwd { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace; font-size: 10.5px; color: var(--pd-subtle); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--pd-border); }
 
     /* Composer */
     .composer-wrap {
@@ -1633,6 +1665,7 @@
       }
       .inspector.drawer-open { display: flex; }
       .inspector-close { display: inline-flex; }
+      .session-pwd { display: none; }
     }
 
     @media (max-width: 860px) {

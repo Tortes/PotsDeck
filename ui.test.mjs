@@ -36,11 +36,12 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  const data={
   id:'ada',
   version:'0.9.14',
+  home:'/home/demo',
   writable:true,
   selected:'c1',
   agents:[
-   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
-   {id:'c1',conversationId:'2',title:'Hello',model:'GPT-5',state:0,parent:'Main',usage:{input:20,output:5,cacheRead:10,cacheWrite:0,latest:35,total:35,cost:0.01}}
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5,pwd:'/home/demo/.pots/bots/ada/workspace'},
+   {id:'c1',conversationId:'2',title:'Hello',model:'GPT-5',state:0,parent:'Main',pwd:'/home/demo/project',usage:{input:20,output:5,cacheRead:10,cacheWrite:0,latest:35,total:35,cost:0.01}}
   ],
   messages:[
    {id:'1-0',role:'assistant',text:'Checking `<script>x</script>` and <img src=x onerror=alert(1)>'},
@@ -85,6 +86,9 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  assert.match(el('feedInner').innerHTML,/npm test/)
  assert.match(el('feedInner').innerHTML,/42 passed/)
  assert.match(el('inspector').innerHTML,/35/)
+ assert.match(el('agentList').innerHTML,/~\/project/)
+ assert.match(el('sessionHeader').innerHTML,/~\/project/)
+ assert.match(el('inspector').innerHTML,/~\/project/)
 
  // Enter control mode via session header button
  assert.match(el('composerWrap').innerHTML,/composerTakeBtn/)
@@ -117,4 +121,5 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
  assert.match(el('topologyView').innerHTML,/topo-canvas/)
  assert.match(el('topologyView').innerHTML,/c1/)
+ assert.match(el('topologyView').innerHTML,/~\/project/)
 })

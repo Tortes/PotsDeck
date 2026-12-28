@@ -15,7 +15,7 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  mkdirSync(dir,{recursive:true})
  const db=new DatabaseSync(join(dir,'bot.sqlite'))
  db.exec('CREATE TABLE pi_entries(id INTEGER PRIMARY KEY,conversation_id INTEGER,record TEXT)')
- const add=()=>db.prepare('INSERT INTO pi_entries VALUES(NULL,2,?)').run(JSON.stringify({model:[{role:'assistant',content:'Testing <img src=x> · 中文',usage:{input:20,output:5,cacheRead:10,cost:{total:0.01}}}]}))
+ const add=()=>db.prepare('INSERT INTO pi_entries VALUES(NULL,2,?)').run(JSON.stringify({model:[{role:'assistant',content:[{type:'text',text:'Testing <img src=x> · 中文'},{type:'toolCall',name:'bash',arguments:{command:'cd /tmp/demo-repo && npm test'}}],usage:{input:20,output:5,cacheRead:10,cost:{total:0.01}}}]}))
  add()
  const calls=[]
  const bot=createServer(async(req,res)=>{
@@ -49,6 +49,8 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  const data=await read()
  assert.equal(data.writable,control)
  assert.equal(data.agents[1].usage.total,control?70:35)
+ assert.equal(data.agents[0].pwd,join(dir,'workspace'))
+ assert.equal(data.agents[1].pwd,'/tmp/demo-repo')
  assert.match(data.messages[0].text,/中文/)
  if(!control){add();assert.equal((await read()).agents[1].usage.total,70)}
  await reader.cancel()
