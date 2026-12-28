@@ -1,5 +1,17 @@
 # Pots Deck
 
+Watch your Pots agents, inspect tool calls, and send instructions from your browser.
+
+![Light theme showing child progress, a live benchmark and token usage](docs/overview.png)
+
+### Direct a child · 接管子任务
+
+Open **Control** to send a message, interrupt a tool, or stop a child. Main can still send tasks.
+
+![中文深色模式下的接管界面，展示工具调用和待发送的指令](docs/control.png)
+
+*Screenshots use sample sessions. Both themes support English and Chinese.*
+
 Local, bilingual browser console for one running Pots bot. Standalone application plugin following https://github.com/Crokily/pi-durable-bot/blob/main/docs/plugins.md . No npm dependencies, build, Pi extension or bot configuration changes.
 
 ## 安装与启动 / Quick start
