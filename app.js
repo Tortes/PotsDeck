@@ -141,7 +141,7 @@
       emptyFeed: '无消息',
       toastControlOn: id => `已接管 ${id}`,
       toastControlOff: id => `已退出 ${id}`,
-      toastSent: () => '已发送',
+      toastSent: id => id ? `已发送至 ${id}` : '已发送',
       toastInterrupted: id => `已中断 ${id}`,
       toastStopped: id => `已停止 ${id}`,
       toastLiveOn: '实时流已开启',
@@ -222,7 +222,7 @@
       emptyFeed: 'No messages',
       toastControlOn: id => `Controlled ${id}`,
       toastControlOff: id => `Released ${id}`,
-      toastSent: () => 'Sent',
+      toastSent: id => id ? `Sent to ${id}` : 'Sent',
       toastInterrupted: id => `Interrupted ${id}`,
       toastStopped: id => `Stopped ${id}`,
       toastLiveOn: 'Live on',
@@ -918,7 +918,9 @@
     const totalUnits = Math.max(1, measure(root.id, 0));
     const slotW = 248;
     const padX = 24;
-    const W = Math.max(800, totalUnits * slotW + padX * 2);
+    const requiredW = totalUnits * slotW + padX * 2;
+    const W = Math.max(800, requiredW);
+    const minW = Math.max(580, requiredW);
     const topY = 92;
     const levelGap = 176;
     const bottomPad = 112;
@@ -1018,14 +1020,16 @@
 
     const canvasStyle = W > 800
       ? `height:${H}px;width:${W}px;min-width:${W}px;max-width:none`
-      : `height:${H}px`;
+      : `height:${H}px;min-width:${minW}px`;
 
     topologyView.innerHTML = `
-      <div class="topo-canvas" style="${canvasStyle}">
-        <svg class="topo-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${edgesSvg}</svg>
-        ${agents.map(nodeHtml).join('')}
-        <button id="openTimelineBtn" class="btn-outline topo-float-btn" type="button">${esc(tr('openTimeline'))}</button>
+      <div class="topo-scroll">
+        <div class="topo-canvas" style="${canvasStyle}">
+          <svg class="topo-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${edgesSvg}</svg>
+          ${agents.map(nodeHtml).join('')}
+        </div>
       </div>
+      <button id="openTimelineBtn" class="btn-outline topo-float-btn" type="button">${esc(tr('openTimeline'))}</button>
     `;
   }
 
@@ -1250,12 +1254,12 @@
     renderTopbar();
   }
 
-  function selectAgent(targetId) {
+  function selectAgent(targetId, { silent = false } = {}) {
     if (!targetId) return false;
     const currentId = data?.selected || activeChild;
     if (targetId === currentId) return true;
     if (!liveEnabled) {
-      showToast(tr('toastPausedSwitch'), 'warn');
+      if (!silent) showToast(tr('toastPausedSwitch'), 'warn');
       return false;
     }
     connect(targetId);
@@ -1359,7 +1363,7 @@
           curTa.value = '';
           if (curTa.style) curTa.style.height = 'auto';
         }
-        showToast(tr('toastSent')(), 'ok');
+        showToast(tr('toastSent')(targetId), 'ok');
       } else if (action === 'interrupt') {
         showToast(tr('toastInterrupted')(targetId), 'warn');
       } else if (action === 'stop') {
@@ -1671,14 +1675,14 @@
       }
       const node = e.target?.closest?.('[data-topo-id]');
       if (!node) return;
-      selectAgent(node.dataset.topoId);
+      selectAgent(node.dataset.topoId, { silent: e.detail > 1 });
     };
     if (topologyView.addEventListener) {
       topologyView.addEventListener('dblclick', e => {
         const node = e.target?.closest?.('[data-topo-id]');
         if (!node) return;
         const targetId = node.dataset.topoId;
-        if (!selectAgent(targetId)) return;
+        if (!selectAgent(targetId, { silent: true })) return;
         viewMode = 'timeline';
         lastFeedKey = '';
         draw();

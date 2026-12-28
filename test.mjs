@@ -9,7 +9,7 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createHash} from 'node:crypto'
 
- test('socket, stream and control boundaries',{timeout:30000},async t=>{
+test('socket, stream and control boundaries',{timeout:30000},async t=>{
  const home=mkdtempSync(join(tmpdir(),'pots-'))
  const dir=join(home,'bots','ada')
  mkdirSync(dir,{recursive:true})

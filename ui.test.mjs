@@ -143,6 +143,7 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
  function el(id){
   if(!els.has(id)){
    const classes=new Set()
+   const listeners=new Map()
    els.set(id,{
     id,
     value:'',
@@ -158,6 +159,13 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
      remove:c=>classes.delete(c),
      toggle:(c,force)=>force===undefined?(classes.has(c)?(classes.delete(c),false):(classes.add(c),true)):(force?(classes.add(c),true):(classes.delete(c),false)),
      contains:c=>classes.has(c)
+    },
+    addEventListener(type,fn){
+     if(!listeners.has(type))listeners.set(type,[])
+     listeners.get(type).push(fn)
+    },
+    dispatch(type,event){
+     for(const fn of listeners.get(type)||[])fn(event)
     },
     querySelectorAll:()=>[],
     replaceChildren(){this.innerHTML=''},
@@ -277,7 +285,7 @@ test('switching agent via command palette while sending preserves other conversa
   {id:'c2',conversationId:'3',title:'Second',model:'GPT-5',state:0,parent:'Main'}
  ]
  let resolveTask
- const {el}=createMockApp(async(url)=>{
+ const {el,toasts}=createMockApp(async(url)=>{
   if(url.startsWith('/events')){
    const child=new URL('http://localhost'+url).searchParams.get('child')||'Main'
    return sseResponse({id:'ada',version:'0.9.14',home:'/home/demo',writable:true,selected:child,agents,messages:[]})
@@ -317,9 +325,10 @@ test('switching agent via command palette while sending preserves other conversa
  resolveTask()
  await flush()
 
- // c2's input and draft must remain intact
+ // c2's input and draft must remain intact, and toast must identify c1
  assert.equal(ta.dataset.cid,'3')
  assert.equal(ta.value,'draft for c2')
+ assert.ok(toasts.some(t=>/c1/.test(t.textContent)&&/(已发送|Sent)/.test(t.textContent)),'expected send toast to mention c1')
 
  // Switch back to c1: c1's draft should have been cleared
  el('agentList').onclick({target:{closest:()=>({dataset:{agent:'c1'}})}})
@@ -377,4 +386,41 @@ test('pausing live stream freezes view and blocks switching until resumed',async
  await flush()
  assert.deepEqual(eventUrls,['/events?child=c1','/events?child=c1','/events?child=c2'])
  assert.match(el('sessionHeader').innerHTML,/>c2</)
+})
+
+test('topology keeps 3-sibling min-width, pins openTimelineBtn outside scroll wrapper, and dedupes paused dblclick toast',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:true,
+  selected:'c1',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+   {id:'c1',conversationId:'2',title:'One',model:'GPT-5',state:0,parent:'Main'},
+   {id:'c2',conversationId:'3',title:'Two',model:'GPT-5',state:0,parent:'Main'},
+   {id:'c3',conversationId:'4',title:'Three',model:'GPT-5',state:0,parent:'Main'}
+  ],
+  messages:[]
+ }
+ const {el,toasts}=createMockApp(async()=>sseResponse(data),'c1')
+ await flush()
+
+ el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
+ const topoHtml=el('topologyView').innerHTML
+ assert.match(topoHtml,/class="topo-canvas" style="[^"]*min-width:792px/)
+ const scrollOpen=topoHtml.indexOf('class="topo-scroll"')
+ const btnIdx=topoHtml.indexOf('id="openTimelineBtn"')
+ assert.ok(scrollOpen>=0&&btnIdx>scrollOpen,'expected #openTimelineBtn after .topo-scroll')
+ assert.match(topoHtml,/<\/div>\s*<button id="openTimelineBtn"/)
+
+ // Pause live stream and simulate click(detail:1) -> click(detail:2) -> dblclick on c2
+ el('liveToggle').onclick()
+ const before=toasts.filter(t=>/暂停|paused/i.test(t.textContent)&&/切换|switch/i.test(t.textContent)).length
+ const hit={target:{closest:sel=>sel==='[data-topo-id]'?{dataset:{topoId:'c2'}}:null}}
+ el('topologyView').onclick({...hit,detail:1})
+ el('topologyView').onclick({...hit,detail:2})
+ el('topologyView').dispatch('dblclick',hit)
+ const after=toasts.filter(t=>/暂停|paused/i.test(t.textContent)&&/切换|switch/i.test(t.textContent)).length
+ assert.equal(after-before,1,'expected only 1 paused-switch toast for a double-click')
 })

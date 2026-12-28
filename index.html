@@ -1337,15 +1337,23 @@
     .topology-view {
       flex: 1;
       min-height: 0;
-      overflow: auto;
-      padding: 24px;
       display: none;
-      align-items: flex-start;
-      justify-content: flex-start;
       position: relative;
+      overflow: hidden;
     }
 
     .topology-view.active { display: flex; }
+
+    .topo-scroll {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      overflow: auto;
+      padding: 24px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: flex-start;
+    }
 
     .topo-canvas {
       position: relative;
@@ -1362,8 +1370,8 @@
 
     .topo-float-btn {
       position: absolute;
-      right: 14px;
-      bottom: 14px;
+      right: 20px;
+      bottom: 20px;
       z-index: 4;
     }
 
