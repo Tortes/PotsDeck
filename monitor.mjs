@@ -15,15 +15,17 @@ import {randomBytes} from 'node:crypto'
 import {createServer} from 'node:http'
 import {DatabaseSync} from 'node:sqlite'
 import {readFileSync,readdirSync} from 'node:fs'
-import {resolve} from 'node:path'
+import {dirname,resolve} from 'node:path'
 import {parseArgs} from 'node:util'
 
 const {values:{control,bot,port}}=parseArgs({options:{control:{type:'boolean'},bot:{type:'string'},port:{type:'string',default:'0'}}})
-const root=resolve(process.env.POTS_HOME || join(homedir(),'.pots'),'bots')
+const userHome=homedir()
+const root=resolve(process.env.POTS_HOME || join(userHome,'.pots'),'bots')
 const ids=readdirSync(root,{withFileTypes:true}).filter(d=>d.isDirectory()).map(d=>d.name)
 const id=bot??(ids.length===1?ids[0]:null)
 if(!ids.includes(id)) throw Error('Choose --bot <id> from '+ids.join(', '))
 const folder=join(root,id)
+const defaultWorkspace=join(folder,'workspace')
 const db=new DatabaseSync(join(folder,'bot.sqlite'),{readOnly:true})
 const key=randomBytes(32).toString('hex')
 function ask(path,body){
@@ -41,19 +43,105 @@ function ask(path,body){
  req.on('error',fail).end(JSON.stringify(body))
  })
 }
+const expandHome=p=>p==='~'?userHome:p.startsWith('~/')?join(userHome,p.slice(2)):p
+function pwdFromCommand(cmd,base){
+ let cur=base,found=false
+ for(const seg of cmd.split(/&&|\|\||;|\n/)){
+  const m=seg.match(/^\s*cd\s+(?:"([^"]+)"|'([^']+)'|(\S+))/)
+  if(!m)continue
+  const raw=(m[1]??m[2]??m[3]).trim()
+  if(!raw||raw==='-'||raw.includes('$'))continue
+  cur=resolve(cur,expandHome(raw))
+  found=true
+ }
+ if(found)return cur
+ const gm=cmd.match(/\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|(\S+))/)
+ if(gm){
+  const raw=(gm[1]??gm[2]??gm[3]).trim()
+  if(raw&&!raw.includes('$'))return resolve(base,expandHome(raw))
+ }
+ return null
+}
+function pwdFromToolCall(name,args,base){
+ if(!args||typeof args!=='object')return null
+ if(typeof args.cwd==='string'&&args.cwd.trim())return resolve(base,expandHome(args.cwd.trim()))
+ if((name==='bash'||name==='shell')&&typeof args.command==='string')return pwdFromCommand(args.command,base)
+ if((name==='grep'||name==='find')&&typeof args.path==='string'&&args.path.trim())return resolve(base,expandHome(args.path.trim()))
+ if((name==='read'||name==='write'||name==='edit')&&typeof args.path==='string'&&args.path.trim())return dirname(resolve(base,expandHome(args.path.trim())))
+ return null
+}
+const customWindows=new Map()
+try{
+ const parsed=JSON.parse(readFileSync(join(userHome,'.pi','agent','models.json'),'utf8'))
+ const addModel=(provider,m)=>{
+  if(!m||typeof m!=='object'||typeof m.contextWindow!=='number'||m.contextWindow<=0)return
+  if(typeof m.id==='string'&&m.id){
+   customWindows.set(m.id.toLowerCase(),m.contextWindow)
+   if(provider)customWindows.set(`${provider}/${m.id}`.toLowerCase(),m.contextWindow)
+  }
+ }
+ if(parsed?.providers&&typeof parsed.providers==='object'){
+  for(const [provider,cfg] of Object.entries(parsed.providers)){
+   if(Array.isArray(cfg?.models))for(const m of cfg.models)addModel(provider,m)
+  }
+ }else if(Array.isArray(parsed)){
+  for(const m of parsed)addModel('',m)
+ }else if(Array.isArray(parsed?.models)){
+  for(const m of parsed.models)addModel('',m)
+ }else if(parsed&&typeof parsed==='object'){
+  for(const [k,v] of Object.entries(parsed)){
+   if(typeof v==='number'&&v>0)customWindows.set(k.toLowerCase(),v)
+   else if(v&&typeof v.contextWindow==='number'&&v.contextWindow>0)customWindows.set(k.toLowerCase(),v.contextWindow)
+  }
+ }
+}catch{}
+function lookupContextWindow(model){
+ if(!model)return null
+ const raw=String(model).trim().toLowerCase()
+ if(!raw)return null
+ if(customWindows.has(raw))return customWindows.get(raw)
+ const short=raw.includes('/')?raw.slice(raw.lastIndexOf('/')+1):raw
+ if(customWindows.has(short))return customWindows.get(short)
+ if(/\b1m\b|\[1m\]/.test(raw))return 1_000_000
+ if(raw.includes('gemini'))return 1_000_000
+ if(raw.includes('gpt-6')||/gpt-5\.[456]/.test(raw))return 1_050_000
+ if(/gpt-5\.[123]/.test(raw))return 400_000
+ if(/gpt-4\.1/.test(raw))return 1_000_000
+ if(raw.includes('gpt-5')||/\bo[134]\b/.test(raw)||/o[134]-/.test(raw))return 200_000
+ if(raw.includes('gpt-4o')||raw.includes('gpt-4-turbo'))return 128_000
+ if(raw.includes('claude'))return 200_000
+ if(raw.includes('grok-4'))return 256_000
+ if(raw.includes('grok'))return 131_072
+ if(raw.includes('qwen'))return 131_072
+ if(raw.includes('deepseek')||raw.includes('kimi')||raw.includes('glm')||raw.includes('minimax'))return 128_000
+ return null
+}
 const usage=new Map()
-const scan=db.prepare("SELECT id,conversation_id AS cid,json_extract(record,'$.model[0].usage') AS u FROM pi_entries WHERE id>? ORDER BY id")
+const pwds=new Map()
+const scan=db.prepare("SELECT id,conversation_id AS cid,json_extract(record,'$.model[0].usage') AS u,json_extract(record,'$.model[0].content') AS c FROM pi_entries WHERE id>? ORDER BY id")
 let last=0
 function update(){
  for(const r of scan.iterate(last)){
+ const k=String(r.cid)
  if(r.u){
- const u=JSON.parse(r.u), k=String(r.cid)
+ const u=JSON.parse(r.u)
  const a=usage.get(k)??{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}
  for(const field of ['input','output','cacheRead','cacheWrite'])a[field]+=u[field]||0
- a.latest=u.totalTokens??((u.input||0)+(u.output||0)+(u.cacheRead||0)+(u.cacheWrite||0))
- a.total+=a.latest
+ const stepTokens=u.totalTokens??((u.input||0)+(u.output||0)+(u.cacheRead||0)+(u.cacheWrite||0))
+ if(stepTokens>0)a.latest=stepTokens
+ a.total+=stepTokens
  if(u.cost?.total!=null)a.cost=(a.cost||0)+u.cost.total
  usage.set(k,a)
+ }
+ if(r.c){
+ const content=JSON.parse(r.c)
+ if(Array.isArray(content)){
+  for(const p of content){
+   if(p?.type!=='toolCall')continue
+   const nextPwd=pwdFromToolCall(p.name,p.arguments,defaultWorkspace)
+   if(nextPwd)pwds.set(k,nextPwd)
+  }
+ }
  }
  last=r.id
  }
@@ -72,16 +160,49 @@ function messages(cid){
  })
 }
 let writable=false,checkAt=0
+function resolvePwd(c){
+ if(c.pwd||c.cwd)return c.pwd||c.cwd
+ const calls=c.activity?.calls
+ if(Array.isArray(calls)){
+  for(let i=calls.length-1;i>=0;i--){
+   const cmd=calls[i]?.command
+   if(typeof cmd==='string'){
+    const livePwd=pwdFromCommand(cmd,defaultWorkspace)
+    if(livePwd)return livePwd
+   }
+  }
+ }
+ return pwds.get(String(c.conversationId))||defaultWorkspace
+}
+function resolveContext(c,isMain,model,u,mainModel,ctx){
+ let used,win,compactAt
+ if(isMain){
+  used=typeof ctx?.used==='number'?ctx.used:(u?.latest??0)
+  win=typeof ctx?.window==='number'?ctx.window:lookupContextWindow(model)
+  compactAt=typeof ctx?.compactAt==='number'?ctx.compactAt:null
+ }else{
+  used=typeof c.context?.used==='number'?c.context.used:(u?.latest??0)
+  win=typeof c.context?.window==='number'?c.context.window:(typeof c.contextWindow==='number'?c.contextWindow:((!c.model||c.model===mainModel)&&typeof ctx?.window==='number'?ctx.window:lookupContextWindow(model)))
+  compactAt=typeof c.context?.compactAt==='number'?c.context.compactAt:null
+ }
+ const pct=win&&win>0?Math.min(100,Math.round((used/win)*1000)/10):null
+ return {used,window:win??null,compactAt,pct}
+}
 async function snapshot(child){
- const [s,{children}]=await Promise.all([ask('/status'),ask('/children')])
+ const [s,{children},ctx]=await Promise.all([ask('/status'),ask('/children'),ask('/context').catch(()=>null)])
  if(control&&Date.now()>checkAt){
  writable=await ask('/tools').then(r=>r.tools.some(t=>t.name==='task')).catch(()=>false)
  checkAt=Date.now()+30000
  }
  update()
- const agents=[{id:'Main',title:s.name||id,conversationId:'1',state:s.waiting?2:s.busy?0:5},...children.reverse().map(c=>({...c,state:c.stoppedAt?4:c.since?0:c.failed?3:c.endedAt?1:2}))].map(c=>({...c,model:c.model||s.model,usage:usage.get(String(c.conversationId))}))
+ const agents=[{id:'Main',title:s.name||id,conversationId:'1',state:s.waiting?2:s.busy?0:5},...children.reverse().map(c=>({...c,state:c.stoppedAt?4:c.since?0:c.failed?3:c.endedAt?1:2}))].map(c=>{
+  const isMain=c.id==='Main'
+  const model=c.model||s.model
+  const u=usage.get(String(c.conversationId))
+  return {...c,model,usage:u,pwd:resolvePwd(c),context:resolveContext(c,isMain,model,u,s.model,ctx)}
+ })
  const a=agents.find(c=>c.id===child)||agents[0]
- return {id,version:s.version,writable,agents,selected:a.id,messages:messages(a.conversationId)}
+ return {id,version:s.version,home:userHome,writable,agents,selected:a.id,messages:messages(a.conversationId)}
 }
 const assets=new Map(['index.html','app.js'].map(f=>['/'+f,readFileSync(new URL(f,import.meta.url))]))
 const server=createServer(async(req,res)=>{
