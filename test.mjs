@@ -15,8 +15,15 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  mkdirSync(dir,{recursive:true})
  const db=new DatabaseSync(join(dir,'bot.sqlite'))
  db.exec('CREATE TABLE pi_entries(id INTEGER PRIMARY KEY,conversation_id INTEGER,record TEXT)')
- const add=()=>db.prepare('INSERT INTO pi_entries VALUES(NULL,2,?)').run(JSON.stringify({model:[{role:'assistant',content:[{type:'text',text:'Testing <img src=x> · 中文'},{type:'toolCall',name:'bash',arguments:{command:'cd /tmp/demo-repo && npm test'}}],usage:{input:20,output:5,cacheRead:10,cost:{total:0.01}}}]}))
+ const insert=db.prepare('INSERT INTO pi_entries VALUES(NULL,?,?)')
+ // Include plain-string content, null/empty/malformed records, and parallel tool calls with toolCallId & isError
+ insert.run(2,JSON.stringify({model:[{role:'user',content:'Plain string user prompt'}]}))
+ insert.run(2,JSON.stringify({model:[{role:'system',content:null}]}))
+ insert.run(2,'{broken json')
+ const add=()=>insert.run(2,JSON.stringify({model:[{role:'assistant',content:[{type:'text',text:'Testing <img src=x> · 中文'},{type:'toolCall',id:'tc-a',name:'bash',arguments:{command:'cd /tmp/demo-repo && npm test'}},{type:'toolCall',id:'tc-b',name:'bash',arguments:{command:'echo second'}}],usage:{input:20,output:5,cacheRead:10,cost:{total:0.01}}}]}))
  add()
+ insert.run(2,JSON.stringify({model:[{role:'toolResult',toolCallId:'tc-b',toolName:'bash',isError:true,content:[{type:'text',text:'B failed'}]}]}))
+ insert.run(2,JSON.stringify({model:[{role:'toolResult',toolCallId:'tc-a',toolName:'bash',isError:false,content:[{type:'text',text:'A ok'}]}]}))
  const calls=[]
  const bot=createServer(async(req,res)=>{
  let result
@@ -54,7 +61,17 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  assert.equal(data.agents[1].pwd,'/tmp/demo-repo')
  assert.deepEqual(data.agents[0].context,{used:42000,window:200000,compactAt:170000,pct:21})
  assert.deepEqual(data.agents[1].context,{used:35,window:200000,compactAt:null,pct:Math.round(35/200000*1000)/10})
- assert.match(data.messages[0].text,/中文/)
+ assert.equal(data.messages[0].text,'Plain string user prompt')
+ assert.match(data.messages[1].text,/中文/)
+ const callA=data.messages.find(m=>m.role==='toolCall'&&m.toolCallId==='tc-a')
+ const callB=data.messages.find(m=>m.role==='toolCall'&&m.toolCallId==='tc-b')
+ const resA=data.messages.find(m=>m.role==='toolResult'&&m.toolCallId==='tc-a')
+ const resB=data.messages.find(m=>m.role==='toolResult'&&m.toolCallId==='tc-b')
+ assert.ok(callA&&callB&&resA&&resB)
+ assert.equal(resA.isError,false)
+ assert.equal(resA.text,'A ok')
+ assert.equal(resB.isError,true)
+ assert.equal(resB.text,'B failed')
  if(!control){add();assert.equal((await read()).agents[1].usage.total,70)}
  await reader.cancel()
  const post=async(action,cid='2')=>(await fetch(origin+'/task',{method:'POST',headers,body:JSON.stringify({action,child:'c1',message:'你好',cid})})).status

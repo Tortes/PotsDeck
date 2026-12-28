@@ -136,3 +136,291 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  assert.match(el('topologyView').innerHTML,/50k\/200k/)
  assert.match(el('topologyView').innerHTML,/25%/)
 })
+
+function createMockApp(fetchImpl, initialChild = 'c1'){
+ const els=new Map()
+ const toasts=[]
+ function el(id){
+  if(!els.has(id)){
+   const classes=new Set()
+   const listeners=new Map()
+   els.set(id,{
+    id,
+    value:'',
+    innerHTML:'',
+    textContent:'',
+    dataset:{},
+    style:{},
+    scrollTop:0,
+    scrollHeight:0,
+    clientHeight:0,
+    classList:{
+     add:c=>classes.add(c),
+     remove:c=>classes.delete(c),
+     toggle:(c,force)=>force===undefined?(classes.has(c)?(classes.delete(c),false):(classes.add(c),true)):(force?(classes.add(c),true):(classes.delete(c),false)),
+     contains:c=>classes.has(c)
+    },
+    addEventListener(type,fn){
+     if(!listeners.has(type))listeners.set(type,[])
+     listeners.get(type).push(fn)
+    },
+    dispatch(type,event){
+     for(const fn of listeners.get(type)||[])fn(event)
+    },
+    querySelectorAll:()=>[],
+    replaceChildren(){this.innerHTML=''},
+    appendChild(child){if(id==='toastStack')toasts.push(child)},
+    focus(){}
+   })
+  }
+  return els.get(id)
+ }
+ const localStorage={}
+ const sessionStorage={}
+ const context=vm.createContext({
+  document:{
+   getElementById:el,
+   querySelector:el,
+   documentElement:el('html'),
+   createElement:tag=>el('tmp-'+tag+'-'+Math.random()),
+   addEventListener(){}
+  },
+  location:{hash:'#secret-key'},
+  history:{replaceState(){}},
+  localStorage,
+  sessionStorage,
+  AbortController,
+  TextDecoderStream,
+  setTimeout:fn=>{const id=globalThis.setTimeout(fn,60000);id.unref?.();return id},
+  clearTimeout:id=>globalThis.clearTimeout(id),
+  fetch:fetchImpl
+ })
+ const code=readFileSync('app.js','utf8').replace(/connect\(\)\s*;\s*\}\)\(\)\s*;?\s*$/,`connect(${JSON.stringify(initialChild)});})();`)
+ vm.runInContext(code,context)
+ return {el,toasts,localStorage,sessionStorage}
+}
+
+function sseResponse(payload){
+ return new Response(new ReadableStream({
+  start(c){
+   c.enqueue(new TextEncoder().encode('data: '+JSON.stringify(payload)+'\n\n'))
+  }
+ }))
+}
+
+const flush=async()=>{for(let i=0;i<6;i++)await new Promise(r=>setImmediate(r))}
+
+test('parallel tool calls pair by toolCallId and display isError status',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:true,
+  selected:'c1',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+   {id:'c1',conversationId:'2',title:'Parallel',model:'GPT-5',state:0,parent:'Main'}
+  ],
+  messages:[
+   {id:'10-0',role:'toolCall',toolCallId:'call-A',name:'bash',text:'{"command":"echo A"}'},
+   {id:'10-1',role:'toolCall',toolCallId:'call-B',name:'bash',text:'{"command":"echo B"}'},
+   {id:'11-0',role:'toolResult',toolCallId:'call-B',name:'bash',text:'RESULT_B_ERR',isError:true},
+   {id:'12-0',role:'toolResult',toolCallId:'call-A',name:'bash',text:'RESULT_A_OK',isError:false}
+  ]
+ }
+ const {el}=createMockApp(async()=>sseResponse(data))
+ await flush()
+
+ const html=el('feedInner').innerHTML
+ const cardA=html.match(/<details id="m10-0"[\s\S]*?<\/details>/)?.[0]||''
+ const cardB=html.match(/<details id="m10-1"[\s\S]*?<\/details>/)?.[0]||''
+ assert.match(cardA,/echo A/)
+ assert.match(cardA,/RESULT_A_OK/)
+ assert.doesNotMatch(cardA,/RESULT_B_ERR/)
+ assert.match(cardA,/tool-status ok/)
+ assert.doesNotMatch(cardA,/is-error/)
+
+ assert.match(cardB,/echo B/)
+ assert.match(cardB,/RESULT_B_ERR/)
+ assert.doesNotMatch(cardB,/RESULT_A_OK/)
+ assert.match(cardB,/is-error/)
+ assert.match(cardB,/tool-status err/)
+})
+
+test('topology renders true multi-level parent hierarchy even when children are reversed',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:true,
+  selected:'c2',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+   {id:'c2',conversationId:'3',title:'Grandchild',model:'GPT-5',state:0,parent:'c1'},
+   {id:'c1',conversationId:'2',title:'Child',model:'GPT-5',state:0,parent:'Main'}
+  ],
+  messages:[]
+ }
+ const {el}=createMockApp(async()=>sseResponse(data),'c2')
+ await flush()
+
+ el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
+ const topoHtml=el('topologyView').innerHTML
+ assert.match(topoHtml,/data-edge-from="Main" data-edge-to="c1"/)
+ assert.match(topoHtml,/data-edge-from="c1" data-edge-to="c2"/)
+ assert.doesNotMatch(topoHtml,/data-edge-from="Main" data-edge-to="c2"/)
+
+ const topOf=id=>{
+  const m=topoHtml.match(new RegExp(`data-topo-id="${id}"[^>]*style="[^"]*top:([0-9.]+)%`))
+  return m?Number(m[1]):NaN
+ }
+ assert.ok(topOf('Main')<topOf('c1'),`expected Main (${topOf('Main')}) above c1 (${topOf('c1')})`)
+ assert.ok(topOf('c1')<topOf('c2'),`expected c1 (${topOf('c1')}) above c2 (${topOf('c2')})`)
+})
+
+test('switching agent via command palette while sending preserves other conversation draft',async()=>{
+ const agents=[
+  {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+  {id:'c1',conversationId:'2',title:'First',model:'GPT-5',state:0,parent:'Main'},
+  {id:'c2',conversationId:'3',title:'Second',model:'GPT-5',state:0,parent:'Main'}
+ ]
+ let resolveTask
+ const {el,toasts}=createMockApp(async(url)=>{
+  if(url.startsWith('/events')){
+   const child=new URL('http://localhost'+url).searchParams.get('child')||'Main'
+   return sseResponse({id:'ada',version:'0.9.14',home:'/home/demo',writable:true,selected:child,agents,messages:[]})
+  }
+  if(url==='/task'){
+   return new Promise(res=>{resolveTask=()=>res(new Response('"OK"',{status:200}))})
+  }
+  return new Response('"OK"',{status:200})
+ },'c1')
+ await flush()
+
+ // Take control of c1 and type draft
+ el('sessionHeader').onclick({target:{id:'takeControlBtn'}})
+ const ta=el('composerTextarea')
+ ta.value='hello c1'
+ el('composerWrap').oninput({target:ta})
+
+ // Start sending on c1 (request remains pending)
+ el('composerWrap').onclick({target:{id:'sendBtn'}})
+ assert.equal(ta.disabled,true)
+
+ // Switch to c2 via command palette while c1 send is still in flight
+ el('cmdTrigger').onclick()
+ const c2Match=el('paletteList').innerHTML.match(/data-pidx="(\d+)"(?:(?!<\/button>)[\s\S])*?c2 · Second/)
+ assert.ok(c2Match,'c2 should appear in command palette')
+ el('paletteList').onclick({target:{closest:()=>({dataset:{pidx:c2Match[1]}})}})
+ await flush()
+
+ // Take control of c2 and type a draft for c2
+ el('sessionHeader').onclick({target:{id:'takeControlBtn'}})
+ assert.equal(ta.dataset.cid,'3')
+ assert.equal(ta.disabled,false)
+ ta.value='draft for c2'
+ el('composerWrap').oninput({target:ta})
+
+ // Complete c1's in-flight send request
+ resolveTask()
+ await flush()
+
+ // c2's input and draft must remain intact, and toast must identify c1
+ assert.equal(ta.dataset.cid,'3')
+ assert.equal(ta.value,'draft for c2')
+ assert.ok(toasts.some(t=>/c1/.test(t.textContent)&&/(已发送|Sent)/.test(t.textContent)),'expected send toast to mention c1')
+
+ // Switch back to c1: c1's draft should have been cleared
+ el('agentList').onclick({target:{closest:()=>({dataset:{agent:'c1'}})}})
+ await flush()
+ el('sessionHeader').onclick({target:{id:'takeControlBtn'}})
+ assert.equal(ta.dataset.cid,'2')
+ assert.equal(ta.value,'')
+})
+
+test('pausing live stream freezes view and blocks switching until resumed',async()=>{
+ const agents=[
+  {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+  {id:'c1',conversationId:'2',title:'First',model:'GPT-5',state:0,parent:'Main'},
+  {id:'c2',conversationId:'3',title:'Second',model:'GPT-5',state:0,parent:'Main'}
+ ]
+ const eventUrls=[]
+ const {el,toasts}=createMockApp(async(url)=>{
+  if(url.startsWith('/events')){
+   eventUrls.push(url)
+   const child=new URL('http://localhost'+url).searchParams.get('child')||'Main'
+   return sseResponse({id:'ada',version:'0.9.14',home:'/home/demo',writable:true,selected:child,agents,messages:[]})
+  }
+  return new Response('"OK"',{status:200})
+ },'c1')
+ await flush()
+ assert.deepEqual(eventUrls,['/events?child=c1'])
+
+ // Pause live stream
+ el('liveToggle').onclick()
+ assert.match(el('sessionHeader').innerHTML,/frozen-pill/)
+ assert.match(el('agentList').innerHTML,/data-agent="c2"[^>]*aria-disabled="true"/)
+
+ // Try switching via sidebar, topology, and command palette while paused
+ el('agentList').onclick({target:{closest:()=>({dataset:{agent:'c2'}})}})
+ el('topologyView').onclick({target:{closest:sel=>sel==='[data-topo-id]'?{dataset:{topoId:'c2'}}:null}})
+ el('cmdTrigger').onclick()
+ const c2Match=el('paletteList').innerHTML.match(/data-pidx="(\d+)"(?:(?!<\/button>)[\s\S])*?c2 · Second/)
+ assert.ok(c2Match)
+ el('paletteList').onclick({target:{closest:()=>({dataset:{pidx:c2Match[1]}})}})
+ await flush()
+
+ // Must remain on c1 with no new /events fetch and warning toasts shown
+ assert.deepEqual(eventUrls,['/events?child=c1'])
+ assert.match(el('sessionHeader').innerHTML,/>c1</)
+ assert.ok(toasts.some(t=>/暂停|paused/i.test(t.textContent)))
+
+ // Resume live stream: must reconnect to c1 (not silently jump to c2)
+ el('liveToggle').onclick()
+ await flush()
+ assert.deepEqual(eventUrls,['/events?child=c1','/events?child=c1'])
+ assert.doesNotMatch(el('sessionHeader').innerHTML,/frozen-pill/)
+
+ // Switching works again once live is resumed
+ el('agentList').onclick({target:{closest:()=>({dataset:{agent:'c2'}})}})
+ await flush()
+ assert.deepEqual(eventUrls,['/events?child=c1','/events?child=c1','/events?child=c2'])
+ assert.match(el('sessionHeader').innerHTML,/>c2</)
+})
+
+test('topology keeps 3-sibling min-width, pins openTimelineBtn outside scroll wrapper, and dedupes paused dblclick toast',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:true,
+  selected:'c1',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+   {id:'c1',conversationId:'2',title:'One',model:'GPT-5',state:0,parent:'Main'},
+   {id:'c2',conversationId:'3',title:'Two',model:'GPT-5',state:0,parent:'Main'},
+   {id:'c3',conversationId:'4',title:'Three',model:'GPT-5',state:0,parent:'Main'}
+  ],
+  messages:[]
+ }
+ const {el,toasts}=createMockApp(async()=>sseResponse(data),'c1')
+ await flush()
+
+ el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
+ const topoHtml=el('topologyView').innerHTML
+ assert.match(topoHtml,/class="topo-canvas" style="[^"]*min-width:792px/)
+ const scrollOpen=topoHtml.indexOf('class="topo-scroll"')
+ const btnIdx=topoHtml.indexOf('id="openTimelineBtn"')
+ assert.ok(scrollOpen>=0&&btnIdx>scrollOpen,'expected #openTimelineBtn after .topo-scroll')
+ assert.match(topoHtml,/<\/div>\s*<button id="openTimelineBtn"/)
+
+ // Pause live stream and simulate click(detail:1) -> click(detail:2) -> dblclick on c2
+ el('liveToggle').onclick()
+ const before=toasts.filter(t=>/暂停|paused/i.test(t.textContent)&&/切换|switch/i.test(t.textContent)).length
+ const hit={target:{closest:sel=>sel==='[data-topo-id]'?{dataset:{topoId:'c2'}}:null}}
+ el('topologyView').onclick({...hit,detail:1})
+ el('topologyView').onclick({...hit,detail:2})
+ el('topologyView').dispatch('dblclick',hit)
+ const after=toasts.filter(t=>/暂停|paused/i.test(t.textContent)&&/切换|switch/i.test(t.textContent)).length
+ assert.equal(after-before,1,'expected only 1 paused-switch toast for a double-click')
+})
