@@ -31,12 +31,6 @@
   };
   const storeGet = k => { try { return typeof localStorage !== 'undefined' ? localStorage[k] : undefined; } catch { return undefined; } };
   const storeSet = (k, v) => { try { if (typeof localStorage !== 'undefined') localStorage[k] = v; } catch {} };
-  const sessGet = k => { try { return typeof sessionStorage !== 'undefined' ? sessionStorage[k] : undefined; } catch { return undefined; } };
-  const sessSet = (k, v) => { try { if (typeof sessionStorage !== 'undefined') sessionStorage[k] = v; } catch {} };
-
-  if (typeof location !== 'undefined' && location.hash) sessSet('key', location.hash.slice(1));
-  if (typeof history !== 'undefined' && history.replaceState) history.replaceState(null, '', '/');
-  const authHeaders = () => ({ Authorization: 'Bearer ' + (sessGet('key') || '') });
 
   const app = $('app');
   const workspace = $('workspace');
@@ -95,6 +89,8 @@
       filterFail: '失败',
       noMatches: '无匹配',
       childrenCount: n => `${n} 子任务`,
+      localCount: n => `${n} 个外部`,
+      mixedCount: (c, e) => `${c} 子任务 · ${e} 外部`,
       control: '接管',
       exitControl: '退出',
       interrupt: '中断',
@@ -127,6 +123,7 @@
       started: '开始',
       convId: 'ID',
       parent: '上级',
+      source: '来源',
       potsVer: 'Pots',
       bot: 'Bot',
       expandAll: '展开全部工具',
@@ -137,7 +134,6 @@
       copied: '已复制',
       copyFailed: '复制失败',
       openTimeline: '时间轴 →',
-      authError: '请打开终端中的完整链接',
       emptyFeed: '无消息',
       toastControlOn: id => `已接管 ${id}`,
       toastControlOff: id => `已退出 ${id}`,
@@ -176,6 +172,8 @@
       filterFail: 'Fail',
       noMatches: 'No matches',
       childrenCount: n => `${n} children`,
+      localCount: n => `${n} external`,
+      mixedCount: (c, e) => `${c} children · ${e} ext`,
       control: 'Control',
       exitControl: 'Exit',
       interrupt: 'Interrupt',
@@ -208,6 +206,7 @@
       started: 'Started',
       convId: 'ID',
       parent: 'Parent',
+      source: 'Source',
       potsVer: 'Pots',
       bot: 'Bot',
       expandAll: 'Expand all tools',
@@ -218,7 +217,6 @@
       copied: 'Copied',
       copyFailed: 'Copy failed',
       openTimeline: 'Timeline →',
-      authError: 'Open the full URL from your terminal',
       emptyFeed: 'No messages',
       toastControlOn: id => `Controlled ${id}`,
       toastControlOff: id => `Released ${id}`,
@@ -255,7 +253,7 @@
   let theme = storeGet('theme') === 'light' ? 'light' : 'dark';
   let viewMode = 'timeline';
   let liveEnabled = true;
-  let connState = 'live'; // 'live' | 'retrying' | 'paused' | 'auth'
+  let connState = 'live'; // 'live' | 'retrying' | 'paused'
   let activeChild = 'Main';
   let statusFilter = 'all';
   let searchQuery = '';
@@ -278,6 +276,8 @@
   const current = () => data ? (data.agents.find(a => a.id === data.selected) || data.agents[0]) : null;
   const draftKey = a => a ? String(a.conversationId ?? a.id) : '';
   const isBusyFor = a => Boolean(a && pendingTasks.has(draftKey(a)));
+  const canControl = a => Boolean(data && data.writable && a && (a.controllable ?? (a.id !== 'Main' && a.state !== 4)) && a.state !== 4);
+  const kindPillHtml = a => (a?.kind && a.kind !== 'pots') ? `<span class="kind-pill">${esc(a.kind)}</span>` : '';
   const elapsedFor = a => {
     const start = toMs(a?.startedAt ?? a?.since);
     if (start == null) return null;
@@ -645,7 +645,7 @@
         if (statusFilter === 'fail' && a.state !== 3) return false;
       }
       if (!q) return true;
-      return [a.id, a.title, a.model, a.pwd].join(' ').toLowerCase().includes(q);
+      return [a.id, a.title, a.model, a.pwd, a.kind, a.pid].join(' ').toLowerCase().includes(q);
     });
 
     if (agentList) {
@@ -678,6 +678,7 @@
               <div class="agent-id-group">
                 ${indicator}
                 <span class="id-tag">${esc(a.id)}</span>
+                ${kindPillHtml(a)}
               </div>
               ${rightStat}
             </div>
@@ -701,7 +702,12 @@
       const summaryRight = hasTok
         ? `${fmtCompact(totalTokens)}${hasCost ? ` · $${totalCost.toFixed(2)}` : ''}`
         : '—';
-      railFooter.innerHTML = `<span>${esc(tr('childrenCount')(children.length))}</span><span class="mono">${esc(summaryRight)}</span>`;
+      const potsChildren = children.filter(c => !c.kind || c.kind === 'pots');
+      const extAgents = children.filter(c => c.kind && c.kind !== 'pots');
+      const footerLeft = extAgents.length === 0
+        ? tr('childrenCount')(children.length)
+        : (potsChildren.length > 0 ? tr('mixedCount')(potsChildren.length, extAgents.length) : tr('localCount')(extAgents.length));
+      railFooter.innerHTML = `<span>${esc(footerLeft)}</span><span class="mono">${esc(summaryRight)}</span>`;
     }
   }
 
@@ -714,7 +720,7 @@
     }
 
     const a = current();
-    const can = Boolean(data.writable && a.id !== 'Main' && a.state !== 4);
+    const can = canControl(a);
     if (!can) manual = false;
 
     sessionHeader.classList?.toggle('control-engaged', manual);
@@ -755,6 +761,7 @@
       <div class="energy-beam"></div>
       <div class="session-title-wrap">
         <span class="session-id-chip">${esc(a.id)}</span>
+        ${kindPillHtml(a)}
         <span class="session-title">${esc(a.title || a.id)}</span>
         <span class="status-pill s-${a.state}">${pillDot}${esc(stateLabel(a.state))}</span>
         ${frozenPill}
@@ -1005,7 +1012,7 @@
       const pwdRow = a.pwd ? `<div class="topo-node-pwd" title="${esc(a.pwd)}">${esc(shortPath(a.pwd))}</div>` : '';
       return `<button class="topo-node ${isRoot ? 'is-root' : ''} ${isSel ? 'selected' : ''} ${frozenOther ? 'is-frozen' : ''}" data-topo-id="${esc(a.id)}" ${frozenOther ? `aria-disabled="true" title="${esc(tr('toastPausedSwitch'))}"` : ''} style="left:${(p.x / W * 100).toFixed(2)}%;top:${(p.y / H * 100).toFixed(2)}%" type="button">
         <div class="topo-node-top">
-          <div class="agent-id-group">${indicator}<span class="id-tag">${esc(a.id)}</span></div>
+          <div class="agent-id-group">${indicator}<span class="id-tag">${esc(a.id)}</span>${kindPillHtml(a)}</div>
           ${right}
         </div>
         <div class="topo-node-title">${esc(a.title || a.id)}</div>
@@ -1036,7 +1043,7 @@
   function renderComposer() {
     if (!composerWrap) return;
     const a = current();
-    const can = Boolean(data && data.writable && a && a.id !== 'Main' && a.state !== 4);
+    const can = canControl(a);
     const show = viewMode === 'timeline' && can;
 
     composerWrap.classList.toggle('hidden', !show);
@@ -1229,6 +1236,8 @@
           <div class="kv-row"><span class="kv-key">${esc(tr('started'))}</span><span class="kv-val mono">${esc(startedStr)}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('convId'))}</span><span class="kv-val mono">${esc(a.conversationId)}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('parent'))}</span><span class="kv-val mono">${esc(a.parent || (a.id === 'Main' ? '—' : 'Main'))}</span></div>
+          ${a.kind && a.kind !== 'pots' ? `<div class="kv-row"><span class="kv-key">${esc(tr('source'))}</span><span class="kv-val mono">${esc(a.kind)}</span></div>` : ''}
+          ${a.pid != null ? `<div class="kv-row"><span class="kv-key">PID</span><span class="kv-val mono tnum">${esc(a.pid)}</span></div>` : ''}
           <div class="kv-row"><span class="kv-key">PWD</span><span class="kv-val mono" title="${esc(a.pwd || '')}">${esc(shortPath(a.pwd))}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('potsVer'))}</span><span class="kv-val mono">${esc(data.version || '—')}</span></div>
           <div class="kv-row"><span class="kv-key">${esc(tr('bot'))}</span><span class="kv-val mono">${esc(data.id || '—')}</span></div>
@@ -1293,15 +1302,8 @@
 
     try {
       const r = await fetch('/events?child=' + encodeURIComponent(child), {
-        headers: authHeaders(),
         signal: controller.signal
       });
-      if (r.status === 401) {
-        connState = 'auth';
-        if (feedInner) feedInner.innerHTML = `<div class="empty-list">${esc(tr('authError'))}</div>`;
-        renderTopbar();
-        return;
-      }
       if (!r.ok) throw Error('HTTP ' + r.status);
       let buffer = '';
       for await (const chunk of r.body.pipeThrough(new TextDecoderStream())) {
@@ -1350,7 +1352,7 @@
     try {
       const r = await fetch('/task', {
         method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ child: targetId, cid: a.conversationId, action, message })
       });
       const text = await r.text();
@@ -1397,7 +1399,7 @@
 
   function toggleControl() {
     const a = current();
-    if (!data || !data.writable || !a || a.id === 'Main' || a.state === 4) return;
+    if (!canControl(a)) return;
     clearConfirm();
     manual = !manual;
     if (manual) viewMode = 'timeline';
@@ -1412,7 +1414,7 @@
     const agents = data ? data.agents : [];
     const currentId = data?.selected || activeChild;
     const agentEntries = agents
-      .filter(a => !q || [a.id, a.title, a.model, a.pwd].join(' ').toLowerCase().includes(q))
+      .filter(a => !q || [a.id, a.title, a.model, a.pwd, a.kind, a.pid].join(' ').toLowerCase().includes(q))
       .map(a => {
         const frozenOther = !liveEnabled && a.id !== currentId;
         return {
@@ -1429,7 +1431,7 @@
       });
 
     const a = current();
-    const can = Boolean(data && data.writable && a && a.id !== 'Main' && a.state !== 4);
+    const can = canControl(a);
     const actionDefs = [
       {
         title: viewMode === 'topology' ? tr('viewTimeline') : tr('viewTopology'),
@@ -1780,6 +1782,7 @@
         const summary = [
           `${a.id} · ${a.title || a.id}`,
           `${stateLabel(a.state)} | ${a.model || '—'}${elSec != null ? ` | ${fmtElapsed(elSec)}` : ''}`,
+          ...(a.kind && a.kind !== 'pots' ? [`source ${a.kind}${a.pid != null ? ` | pid ${a.pid}` : ''}`] : (a.pid != null ? [`pid ${a.pid}`] : [])),
           ...(a.pwd ? [`pwd ${a.pwd}`] : []),
           ...(a.context && (a.context.window || a.context.used) ? [`context ${ctxTitle(a.context)}`] : []),
           `tokens ${fmt(u.total)} (in ${fmt(u.input)}, out ${fmt(u.output)}, cacheR ${fmt(u.cacheRead)}, cacheW ${fmt(u.cacheWrite)}) | ${u.cost == null ? '—' : '$' + Number(u.cost).toFixed(4)}`

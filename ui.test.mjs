@@ -50,7 +50,6 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
   ]
  }
  const localStorage={}
- const sessionStorage={}
  const context=vm.createContext({
   document:{
    getElementById:el,
@@ -59,10 +58,7 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
    createElement:tag=>el('tmp-'+tag+'-'+Math.random()),
    addEventListener(){}
   },
-  location:{hash:'#secret-key'},
-  history:{replaceState(){}},
   localStorage,
-  sessionStorage,
   AbortController,
   TextDecoderStream,
   setTimeout:fn=>{const id=globalThis.setTimeout(fn,60000);id.unref?.();return id},
@@ -80,7 +76,6 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  vm.runInContext(code,context)
  await new Promise(resolve=>setImmediate(resolve))
 
- assert.equal(sessionStorage.key,'secret-key')
  assert.match(el('feedInner').innerHTML,/&lt;img/)
  assert.doesNotMatch(el('feedInner').innerHTML,/<img src=x/)
  assert.match(el('feedInner').innerHTML,/npm test/)
@@ -176,7 +171,6 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
   return els.get(id)
  }
  const localStorage={}
- const sessionStorage={}
  const context=vm.createContext({
   document:{
    getElementById:el,
@@ -185,10 +179,7 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
    createElement:tag=>el('tmp-'+tag+'-'+Math.random()),
    addEventListener(){}
   },
-  location:{hash:'#secret-key'},
-  history:{replaceState(){}},
   localStorage,
-  sessionStorage,
   AbortController,
   TextDecoderStream,
   setTimeout:fn=>{const id=globalThis.setTimeout(fn,60000);id.unref?.();return id},
@@ -197,7 +188,7 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
  })
  const code=readFileSync('app.js','utf8').replace(/connect\(\)\s*;\s*\}\)\(\)\s*;?\s*$/,`connect(${JSON.stringify(initialChild)});})();`)
  vm.runInContext(code,context)
- return {el,toasts,localStorage,sessionStorage}
+ return {el,toasts,localStorage}
 }
 
 function sseResponse(payload){
@@ -423,4 +414,39 @@ test('topology keeps 3-sibling min-width, pins openTimelineBtn outside scroll wr
  el('topologyView').dispatch('dblclick',hit)
  const after=toasts.filter(t=>/暂停|paused/i.test(t.textContent)&&/切换|switch/i.test(t.textContent)).length
  assert.equal(after-before,1,'expected only 1 paused-switch toast for a double-click')
+})
+
+test('local pi agent shows kind pill and PID while staying strictly read-only even when writable is true',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:true,
+  selected:'pi-48210',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5,kind:'pots',controllable:false},
+   {id:'pi-48210',conversationId:'pi:sess-48210',title:'Local refactor',model:'gpt-5',state:0,kind:'pi',pid:48210,controllable:false,parent:'Main',pwd:'/home/demo/app'}
+  ],
+  messages:[
+   {id:'p1',role:'assistant',text:'Working locally'}
+  ]
+ }
+ const {el}=createMockApp(async()=>sseResponse(data),'pi-48210')
+ await flush()
+
+ assert.match(el('agentList').innerHTML,/class="kind-pill">pi</)
+ assert.match(el('sessionHeader').innerHTML,/class="kind-pill">pi</)
+ assert.doesNotMatch(el('sessionHeader').innerHTML,/takeControlBtn/)
+ assert.equal(el('composerWrap').classList.contains('hidden'),true)
+ assert.match(el('inspector').innerHTML,/48210/)
+ assert.match(el('inspector').innerHTML,/来源|Source/)
+ assert.match(el('railFooter').innerHTML,/1 个外部|1 external/)
+
+ // Command palette must not expose a control action for non-child agents
+ el('cmdTrigger').onclick()
+ assert.doesNotMatch(el('paletteList').innerHTML,/接管 pi-48210|Control pi-48210/)
+
+ // Topology should also display kind-pill
+ el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
+ assert.match(el('topologyView').innerHTML,/class="kind-pill">pi</)
 })
