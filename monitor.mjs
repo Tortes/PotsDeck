@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createServer, request } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -60,7 +60,6 @@ if (!ids.includes(id)) throw Error("Choose --bot <id> from " + ids.join(", "));
 const folder = join(root, id);
 const defaultWorkspace = join(folder, "workspace");
 const db = new DatabaseSync(join(folder, "bot.sqlite"), { readOnly: true });
-const key = randomBytes(32).toString("hex");
 
 function ask(path, body) {
   return new Promise((done, fail) => {
@@ -335,7 +334,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(200, { "Content-Type": (path.endsWith("js") ? "text/javascript" : "text/html") + "; charset=utf-8" });
     return res.end(assets.get(path));
   }
-  if (req.headers.authorization !== "Bearer " + key) return reject(401);
+  if (req.headers["sec-fetch-site"] === "cross-site") return reject(403);
   if (path === "/events" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     let prev = "";
@@ -384,4 +383,4 @@ const server = createServer(async (req, res) => {
     reject(502, e.message);
   }
 });
-server.listen(Number(port), "127.0.0.1", () => console.log("http://127.0.0.1:" + server.address().port + "/#" + key));
+server.listen(Number(port), "127.0.0.1", () => console.log("http://127.0.0.1:" + server.address().port + "/"));

@@ -50,7 +50,6 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
   ]
  }
  const localStorage={}
- const sessionStorage={}
  const context=vm.createContext({
   document:{
    getElementById:el,
@@ -59,10 +58,7 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
    createElement:tag=>el('tmp-'+tag+'-'+Math.random()),
    addEventListener(){}
   },
-  location:{hash:'#secret-key'},
-  history:{replaceState(){}},
   localStorage,
-  sessionStorage,
   AbortController,
   TextDecoderStream,
   setTimeout:fn=>{const id=globalThis.setTimeout(fn,60000);id.unref?.();return id},
@@ -80,7 +76,6 @@ test('render child, escape output, pair tools, switch language/theme/view, and c
  vm.runInContext(code,context)
  await new Promise(resolve=>setImmediate(resolve))
 
- assert.equal(sessionStorage.key,'secret-key')
  assert.match(el('feedInner').innerHTML,/&lt;img/)
  assert.doesNotMatch(el('feedInner').innerHTML,/<img src=x/)
  assert.match(el('feedInner').innerHTML,/npm test/)
@@ -176,7 +171,6 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
   return els.get(id)
  }
  const localStorage={}
- const sessionStorage={}
  const context=vm.createContext({
   document:{
    getElementById:el,
@@ -185,10 +179,7 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
    createElement:tag=>el('tmp-'+tag+'-'+Math.random()),
    addEventListener(){}
   },
-  location:{hash:'#secret-key'},
-  history:{replaceState(){}},
   localStorage,
-  sessionStorage,
   AbortController,
   TextDecoderStream,
   setTimeout:fn=>{const id=globalThis.setTimeout(fn,60000);id.unref?.();return id},
@@ -197,7 +188,7 @@ function createMockApp(fetchImpl, initialChild = 'c1'){
  })
  const code=readFileSync('app.js','utf8').replace(/connect\(\)\s*;\s*\}\)\(\)\s*;?\s*$/,`connect(${JSON.stringify(initialChild)});})();`)
  vm.runInContext(code,context)
- return {el,toasts,localStorage,sessionStorage}
+ return {el,toasts,localStorage}
 }
 
 function sseResponse(payload){

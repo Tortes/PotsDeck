@@ -31,12 +31,6 @@
   };
   const storeGet = k => { try { return typeof localStorage !== 'undefined' ? localStorage[k] : undefined; } catch { return undefined; } };
   const storeSet = (k, v) => { try { if (typeof localStorage !== 'undefined') localStorage[k] = v; } catch {} };
-  const sessGet = k => { try { return typeof sessionStorage !== 'undefined' ? sessionStorage[k] : undefined; } catch { return undefined; } };
-  const sessSet = (k, v) => { try { if (typeof sessionStorage !== 'undefined') sessionStorage[k] = v; } catch {} };
-
-  if (typeof location !== 'undefined' && location.hash) sessSet('key', location.hash.slice(1));
-  if (typeof history !== 'undefined' && history.replaceState) history.replaceState(null, '', '/');
-  const authHeaders = () => ({ Authorization: 'Bearer ' + (sessGet('key') || '') });
 
   const app = $('app');
   const workspace = $('workspace');
@@ -140,7 +134,6 @@
       copied: '已复制',
       copyFailed: '复制失败',
       openTimeline: '时间轴 →',
-      authError: '请打开终端中的完整链接',
       emptyFeed: '无消息',
       toastControlOn: id => `已接管 ${id}`,
       toastControlOff: id => `已退出 ${id}`,
@@ -224,7 +217,6 @@
       copied: 'Copied',
       copyFailed: 'Copy failed',
       openTimeline: 'Timeline →',
-      authError: 'Open the full URL from your terminal',
       emptyFeed: 'No messages',
       toastControlOn: id => `Controlled ${id}`,
       toastControlOff: id => `Released ${id}`,
@@ -261,7 +253,7 @@
   let theme = storeGet('theme') === 'light' ? 'light' : 'dark';
   let viewMode = 'timeline';
   let liveEnabled = true;
-  let connState = 'live'; // 'live' | 'retrying' | 'paused' | 'auth'
+  let connState = 'live'; // 'live' | 'retrying' | 'paused'
   let activeChild = 'Main';
   let statusFilter = 'all';
   let searchQuery = '';
@@ -1310,15 +1302,8 @@
 
     try {
       const r = await fetch('/events?child=' + encodeURIComponent(child), {
-        headers: authHeaders(),
         signal: controller.signal
       });
-      if (r.status === 401) {
-        connState = 'auth';
-        if (feedInner) feedInner.innerHTML = `<div class="empty-list">${esc(tr('authError'))}</div>`;
-        renderTopbar();
-        return;
-      }
       if (!r.ok) throw Error('HTTP ' + r.status);
       let buffer = '';
       for await (const chunk of r.body.pipeThrough(new TextDecoderStream())) {
@@ -1367,7 +1352,7 @@
     try {
       const r = await fetch('/task', {
         method: 'POST',
-        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ child: targetId, cid: a.conversationId, action, message })
       });
       const text = await r.text();

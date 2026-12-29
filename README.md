@@ -64,7 +64,7 @@ node monitor.mjs --bot ada --no-pi
 node monitor.mjs --bot ada --pi-recent 30 --external-dir /tmp/my-agents --provider ./my-provider.mjs
 ```
 
-Open the full URL printed in the terminal (including the `#key` fragment).
+Open the URL printed in the terminal (`http://127.0.0.1:<port>/`).
 
 ### Remote hosts (SSH tunnel)
 
@@ -76,7 +76,7 @@ node monitor.mjs --bot ada --port 8787
 ssh -N -L 8787:127.0.0.1:8787 user@host
 ```
 
-> **中文快速上手**：在运行 Pots 的机器上使用 Node.js 24+ 执行上述命令即可（只有一个 Bot 时可省略 `--bot ada`；也支持通过 `POTS_HOME` 指定目录）。务必打开终端打印的**完整链接**（包含 `#` 后的密钥）。`Ctrl+C` 停止，直接删除目录即可卸载。自定义 Agent 接入详见 [docs/custom-agents.md](docs/custom-agents.md)。
+> **中文快速上手**：在运行 Pots 的机器上使用 Node.js 24+ 执行上述命令即可（只有一个 Bot 时可省略 `--bot ada`；也支持通过 `POTS_HOME` 指定目录）。直接打开终端打印的 `http://127.0.0.1:<port>/` 即可访问，无需密钥。`Ctrl+C` 停止，直接删除目录即可卸载。自定义 Agent 接入详见 [docs/custom-agents.md](docs/custom-agents.md)。
 
 ---
 
@@ -94,8 +94,7 @@ ssh -N -L 8787:127.0.0.1:8787 user@host
 ## Security Model
 
 - Binds strictly to `127.0.0.1` — never expose the port publicly.
-- Enforces `Host` / `Origin` checks, bearer token auth, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and a strict CSP (`default-src 'self'`).
-- Extracts the `#key` token from the URL fragment into `sessionStorage` and immediately scrubs the address bar with `history.replaceState`.
+- Enforces `Host`, `Origin`, and `Sec-Fetch-Site` cross-site checks, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and a strict CSP (`default-src 'self'`).
 - Opens `bot.sqlite` in read-only mode.
 - Guards `/task` mutations with `conversationId` matching (`409` on mismatch) and zero automatic write retries. Non-child agents (`Main`, local `pi`, external manifests, custom providers) are strictly read-only.
 - All dynamic output, Markdown, and syntax-highlighted tokens are HTML-escaped prior to rendering.

@@ -49,9 +49,10 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  const proc=spawn(process.execPath,['monitor.mjs','--no-pi',...(control?['--control']:[])],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
  try{
  const url=new URL(String((await once(proc.stdout,'data'))[0]).trim())
- const origin=url.origin,headers={Authorization:'Bearer '+url.hash.slice(1),Origin:origin}
- assert.equal((await fetch(origin+'/events')).status,401)
- const r=await fetch(origin+'/events?child=c1',{headers})
+ assert.equal(url.hash,'')
+ const origin=url.origin,headers={Origin:origin}
+ assert.equal((await fetch(origin+'/events',{headers:{'Sec-Fetch-Site':'cross-site'}})).status,403)
+ const r=await fetch(origin+'/events?child=c1')
  const reader=r.body.pipeThrough(new TextDecoderStream()).getReader()
  const read=async()=>JSON.parse((await reader.read()).value.slice(6))
  const data=await read()
@@ -74,9 +75,10 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  assert.equal(resB.text,'B failed')
  if(!control){add();assert.equal((await read()).agents[1].usage.total,70)}
  await reader.cancel()
- const post=async(action,cid='2')=>(await fetch(origin+'/task',{method:'POST',headers,body:JSON.stringify({action,child:'c1',message:'你好',cid})})).status
+ const post=async(action,cid='2',hdrs=headers)=>(await fetch(origin+'/task',{method:'POST',headers:hdrs,body:JSON.stringify({action,child:'c1',message:'你好',cid})})).status
  assert.equal(await post('send'),control?200:403)
  if(control){
+ assert.equal(await post('send','2',{Origin:'https://evil.example'}),403)
  assert.equal(await post('start'),400)
  assert.equal(await post('stop','3'),409)
  assert.equal(await post('interrupt'),200)
@@ -127,8 +129,9 @@ test('external agents are streamed read-only and blocked from POST /task',{timeo
  const proc=spawn(process.execPath,['monitor.mjs','--control','--no-pi','--external-dir',extDir],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
  try{
   const url=new URL(String((await once(proc.stdout,'data'))[0]).trim())
-  const origin=url.origin,headers={Authorization:'Bearer '+url.hash.slice(1),Origin:origin}
-  const r=await fetch(origin+'/events?child=ext-codex-1',{headers})
+  assert.equal(url.hash,'')
+  const origin=url.origin,headers={Origin:origin}
+  const r=await fetch(origin+'/events?child=ext-codex-1')
   const reader=r.body.pipeThrough(new TextDecoderStream()).getReader()
   const data=JSON.parse((await reader.read()).value.slice(6))
   await reader.cancel()
