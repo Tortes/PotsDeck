@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readlinkSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { encodePiCwd, expandHome, parsePiSessionFile } from './shared.mjs';
@@ -268,6 +268,42 @@ async function defaultReadOpenSessions(pids, sessionsDir) {
   return out;
 }
 
+async function defaultReadPotsChildren(pids) {
+  const out = new Map();
+  if (!pids.length) return out;
+  if (process.platform === 'linux') {
+    for (const pid of pids) {
+      try {
+        const raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
+        for (const entry of raw.split('\0')) {
+          if (entry.startsWith('POTS_CHILD=')) {
+            const val = entry.slice('POTS_CHILD='.length).trim();
+            if (val) out.set(pid, val);
+            break;
+          }
+        }
+      } catch {}
+    }
+    return out;
+  }
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync('ps', ['eww', '-o', 'pid=,command=', '-p', pids.join(',')], {
+        timeout: 2500,
+        maxBuffer: 4 * 1024 * 1024
+      });
+      for (const line of stdout.split('\n')) {
+        const m = line.match(/^\s*(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        const envMatch = m[2].match(/\bPOTS_CHILD=([^\s]+)/);
+        if (envMatch && envMatch[1]) out.set(pid, envMatch[1]);
+      }
+    } catch {}
+  }
+  return out;
+}
+
 function listJsonlFiles(dir) {
   try {
     return readdirSync(dir)
@@ -332,6 +368,7 @@ export function createPiProvider(opts = {}) {
     scanProcesses = defaultScanProcesses,
     readCwds = defaultReadCwds,
     readOpenSessions = defaultReadOpenSessions,
+    readPotsChildren = defaultReadPotsChildren,
     now = () => Date.now()
   } = opts;
 
@@ -370,7 +407,7 @@ export function createPiProvider(opts = {}) {
         }
       }
 
-      const liveProcs = [];
+      let liveProcs = [];
       for (const p of cachedProcs) {
         if (!p || typeof p.pid !== 'number' || p.pid === process.pid) continue;
         if (!isPiProcess(p.args, process.pid)) continue;
@@ -384,17 +421,55 @@ export function createPiProvider(opts = {}) {
         });
       }
 
+      const rawPidList = liveProcs.map(p => p.pid);
+      const [cwds, openMap, potsChildren] = await Promise.all([
+        readCwds(rawPidList).catch(() => new Map()),
+        readOpenSessions(rawPidList, sessionsDir).catch(() => new Map()),
+        readPotsChildren(rawPidList).catch(() => new Map())
+      ]);
+
+      // Collapse thin wrapper/shim parent pi processes that have no explicit session
+      let collapsed = true;
+      while (collapsed) {
+        collapsed = false;
+        const byPid = new Map(liveProcs.map(p => [p.pid, p]));
+        const parentsWithKids = new Set();
+        for (const p of liveProcs) {
+          if (byPid.has(p.ppid) && p.ppid !== p.pid) parentsWithKids.add(p.ppid);
+        }
+        const dropMap = new Map();
+        for (const p of liveProcs) {
+          if (parentsWithKids.has(p.pid) && !p.flags.session && !p.flags.sessionId && !openMap.has(p.pid)) {
+            dropMap.set(p.pid, p.ppid);
+          }
+        }
+        if (dropMap.size > 0) {
+          collapsed = true;
+          for (const pid of dropMap.keys()) seenProcs.delete(pid);
+          liveProcs = liveProcs
+            .filter(p => !dropMap.has(p.pid))
+            .map(p => (dropMap.has(p.ppid) ? { ...p, ppid: dropMap.get(p.ppid) } : p));
+        }
+      }
+
       const livePids = new Set(liveProcs.map(p => p.pid));
       // Remove stale exited entries for PIDs that are live again
       for (let i = exitedProcs.length - 1; i >= 0; i--) {
         if (livePids.has(exitedProcs[i].pid)) exitedProcs.splice(i, 1);
       }
-
-      const pidList = liveProcs.map(p => p.pid);
-      const [cwds, openMap] = await Promise.all([
-        readCwds(pidList).catch(() => new Map()),
-        readOpenSessions(pidList, sessionsDir).catch(() => new Map())
-      ]);
+      // Move disappeared processes into exitedProcs BEFORE session matching (deduplicated by pid)
+      for (const [pid, prev] of [...seenProcs.entries()]) {
+        if (livePids.has(pid)) continue;
+        seenProcs.delete(pid);
+        for (let i = exitedProcs.length - 1; i >= 0; i--) {
+          if (exitedProcs[i].pid === pid) exitedProcs.splice(i, 1);
+        }
+        exitedProcs.unshift({
+          ...prev,
+          endedAt: currentNow
+        });
+      }
+      if (exitedProcs.length > MAX_EXITED) exitedProcs.length = MAX_EXITED;
 
       const procCwds = new Map();
       for (const proc of liveProcs) {
@@ -406,9 +481,16 @@ export function createPiProvider(opts = {}) {
       const assignedFiles = new Set();
 
       // Pass 1: reserve explicit bindings (--session, open FD, --session-id)
+      // If a live process explicitly claims an exited process's session, drop the stale exited entry.
       for (const proc of liveProcs) {
         const explicit = findExplicitSession(proc, procCwds.get(proc.pid), openMap, sessionsDir, home);
         if (explicit) {
+          const normExplicit = resolve(explicit);
+          for (let i = exitedProcs.length - 1; i >= 0; i--) {
+            if (exitedProcs[i].sessionFile && resolve(exitedProcs[i].sessionFile) === normExplicit) {
+              exitedProcs.splice(i, 1);
+            }
+          }
           sessionByPid.set(proc.pid, explicit);
           assignedFiles.add(explicit);
         }
@@ -423,6 +505,11 @@ export function createPiProvider(opts = {}) {
           sessionByPid.set(proc.pid, prev.sessionFile);
           assignedFiles.add(prev.sessionFile);
         }
+      }
+
+      // Reserve remaining exited session files before Pass 3 so new processes don't fuzzy-steal them
+      for (const ex of exitedProcs) {
+        if (ex.sessionFile) assignedFiles.add(ex.sessionFile);
       }
 
       // Pass 3: fuzzy mtime fallback for remaining unmatched processes
@@ -451,28 +538,27 @@ export function createPiProvider(opts = {}) {
           : null;
 
         const startedAt = parsed?.startedAt ?? prev?.startedAt ?? currentNow;
+        const parent = potsChildren.get(proc.pid)
+          || ((livePids.has(proc.ppid) || seenProcs.has(proc.ppid)) && proc.ppid !== proc.pid ? `pi-${proc.ppid}` : 'Main');
+        const title = parsed?.sessionName || parsed?.firstUserText || proc.flags.name || proc.flags.prompt || (cwd ? basename(cwd) : '') || `pi #${proc.pid}`;
+        const model = parsed?.model || proc.flags.model || null;
+
         seenProcs.set(proc.pid, {
           pid: proc.pid,
           ppid: proc.ppid,
+          parent,
           cwd,
           sessionFile,
           flags: proc.flags,
           startedAt,
-          model: parsed?.model || proc.flags.model || prev?.model || null,
-          title: parsed?.sessionName || parsed?.firstUserText || proc.flags.name || proc.flags.prompt || (cwd ? basename(cwd) : '') || `pi #${proc.pid}`
+          model: model || prev?.model || null,
+          title
         });
 
         let state;
         if (parsed?.lastStopReason === 'error') state = 3;
         else if (!parsed || parsed.hasPendingToolCall || parsed.lastEntryRole === 'user' || (currentNow - parsed.mtimeMs < 12000)) state = 0;
         else state = 5;
-
-        const parent = (livePids.has(proc.ppid) || seenProcs.has(proc.ppid)) && proc.ppid !== proc.pid
-          ? `pi-${proc.ppid}`
-          : 'Main';
-
-        const title = parsed?.sessionName || parsed?.firstUserText || proc.flags.name || proc.flags.prompt || (cwd ? basename(cwd) : '') || `pi #${proc.pid}`;
-        const model = parsed?.model || proc.flags.model || null;
 
         agents.push({
           id: `pi-${proc.pid}`,
@@ -494,20 +580,6 @@ export function createPiProvider(opts = {}) {
         });
       }
 
-      // Move disappeared processes into exitedProcs (deduplicated by pid)
-      for (const [pid, prev] of [...seenProcs.entries()]) {
-        if (livePids.has(pid)) continue;
-        seenProcs.delete(pid);
-        for (let i = exitedProcs.length - 1; i >= 0; i--) {
-          if (exitedProcs[i].pid === pid) exitedProcs.splice(i, 1);
-        }
-        exitedProcs.unshift({
-          ...prev,
-          endedAt: currentNow
-        });
-      }
-      if (exitedProcs.length > MAX_EXITED) exitedProcs.length = MAX_EXITED;
-
       for (const ex of exitedProcs) {
         const parsed = ex.sessionFile
           ? parsePiSessionFile(ex.sessionFile, {
@@ -525,7 +597,7 @@ export function createPiProvider(opts = {}) {
           source: 'pi-local',
           controllable: false,
           pid: ex.pid,
-          parent: 'Main',
+          parent: ex.parent || 'Main',
           title: parsed?.sessionName || parsed?.firstUserText || ex.title || `pi #${ex.pid}`,
           model: parsed?.model || ex.model || null,
           state,
