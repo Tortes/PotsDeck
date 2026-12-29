@@ -267,6 +267,7 @@
   let lastFeedKey = '';
   let lastFeedSignature = '';
   let hoveredTopoId = null;
+  let topoParentOf = new Map();
   let paletteOpen = false;
   let paletteIndex = 0;
   let paletteItems = [];
@@ -274,6 +275,15 @@
   const tr = key => I18N[lang][key];
   const stateLabel = idx => STATE_LABELS[lang][idx] ?? '';
   const current = () => data ? (data.agents.find(a => a.id === data.selected) || data.agents[0]) : null;
+  const matchesStatusFilter = a => {
+    if (statusFilter === 'all') return true;
+    if (statusFilter === 'run') return a.state === 0;
+    if (statusFilter === 'wait') return a.state === 2;
+    if (statusFilter === 'done') return a.state === 1;
+    if (statusFilter === 'fail') return a.state === 3;
+    return true;
+  };
+  const matchesSearch = (a, q) => !q || [a.id, a.title, a.model, a.pwd, a.kind, a.pid].join(' ').toLowerCase().includes(q);
   const draftKey = a => a ? String(a.conversationId ?? a.id) : '';
   const isBusyFor = a => Boolean(a && pendingTasks.has(draftKey(a)));
   const canControl = a => Boolean(data && data.writable && a && (a.controllable ?? (a.id !== 'Main' && a.state !== 4)) && a.state !== 4);
@@ -638,14 +648,8 @@
 
     const q = searchQuery.trim().toLowerCase();
     const filtered = agents.filter(a => {
-      if (statusFilter !== 'all' && a.id !== 'Main') {
-        if (statusFilter === 'run' && a.state !== 0) return false;
-        if (statusFilter === 'wait' && a.state !== 2) return false;
-        if (statusFilter === 'done' && a.state !== 1) return false;
-        if (statusFilter === 'fail' && a.state !== 3) return false;
-      }
-      if (!q) return true;
-      return [a.id, a.title, a.model, a.pwd, a.kind, a.pid].join(' ').toLowerCase().includes(q);
+      if (statusFilter !== 'all' && a.id !== 'Main' && !matchesStatusFilter(a)) return false;
+      return matchesSearch(a, q);
     });
 
     if (agentList) {
@@ -695,10 +699,26 @@
     }
 
     if (railFooter) {
-      const hasTok = agents.some(a => a.usage?.total != null);
-      const totalTokens = agents.reduce((acc, a) => acc + (a.usage?.total || 0), 0);
-      const hasCost = agents.some(a => a.usage?.cost != null);
-      const totalCost = agents.reduce((acc, a) => acc + (a.usage?.cost || 0), 0);
+      const seenConv = new Set();
+      let hasTok = false;
+      let totalTokens = 0;
+      let hasCost = false;
+      let totalCost = 0;
+      for (const a of agents) {
+        const cid = a.conversationId ? String(a.conversationId) : '';
+        if (cid) {
+          if (seenConv.has(cid)) continue;
+          seenConv.add(cid);
+        }
+        if (a.usage?.total != null) {
+          hasTok = true;
+          totalTokens += a.usage.total || 0;
+        }
+        if (a.usage?.cost != null) {
+          hasCost = true;
+          totalCost += a.usage.cost || 0;
+        }
+      }
       const summaryRight = hasTok
         ? `${fmtCompact(totalTokens)}${hasCost ? ` · $${totalCost.toFixed(2)}` : ''}`
         : '—';
@@ -865,6 +885,37 @@
     lastFeedSignature = sig;
   }
 
+  function computeAncestorEdges(parentMap) {
+    const ancestorEdges = new Set();
+    const markAncestors = id => {
+      let cur = id;
+      const seen = new Set();
+      while (cur && parentMap.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        const p = parentMap.get(cur);
+        ancestorEdges.add(`${p}->${cur}`);
+        cur = p;
+      }
+    };
+    if (hoveredTopoId) markAncestors(hoveredTopoId);
+    if (data?.selected) markAncestors(data.selected);
+    return ancestorEdges;
+  }
+
+  function updateTopologyHighlight() {
+    if (!topologyView || !data) return;
+    const edges = topologyView.querySelectorAll?.('.topo-edge');
+    if (!edges || !edges.length) return;
+    const ancestorEdges = computeAncestorEdges(topoParentOf);
+    for (const edge of edges) {
+      const from = edge.dataset?.edgeFrom;
+      const to = edge.dataset?.edgeTo;
+      if (!from || !to) continue;
+      const hi = ancestorEdges.has(`${from}->${to}`) || hoveredTopoId === from;
+      edge.classList?.toggle('active-path', hi);
+    }
+  }
+
   function renderTopology() {
     if (!topologyView) return;
     const isTopo = viewMode === 'topology';
@@ -873,112 +924,118 @@
 
     const agents = data.agents;
     if (!agents.length) {
+      topoParentOf = new Map();
       topologyView.innerHTML = '';
       return;
     }
 
     const byId = new Map(agents.map(a => [a.id, a]));
     const root = byId.get('Main') || agents[0];
-    const parentOf = new Map();
+    const fullParentOf = new Map();
     for (const a of agents) {
       if (a.id === root.id) continue;
       const candidate = a.parent && byId.has(a.parent) && a.parent !== a.id ? a.parent : root.id;
-      parentOf.set(a.id, candidate);
+      fullParentOf.set(a.id, candidate);
     }
     for (const a of agents) {
       if (a.id === root.id) continue;
       const seen = new Set([a.id]);
-      let cur = parentOf.get(a.id);
+      let cur = fullParentOf.get(a.id);
       while (cur && cur !== root.id) {
         if (seen.has(cur)) {
-          parentOf.set(a.id, root.id);
+          fullParentOf.set(a.id, root.id);
           break;
         }
         seen.add(cur);
-        cur = parentOf.get(cur);
+        cur = fullParentOf.get(cur);
       }
     }
 
-    const childrenOf = new Map(agents.map(a => [a.id, []]));
-    for (const a of agents) {
-      if (a.id === root.id) continue;
-      childrenOf.get(parentOf.get(a.id)).push(a);
+    const q = searchQuery.trim().toLowerCase();
+    const visibleAgents = (statusFilter === 'all' && !q)
+      ? agents
+      : agents.filter(a => matchesStatusFilter(a) && matchesSearch(a, q));
+
+    if (!visibleAgents.length) {
+      topoParentOf = new Map();
+      topologyView.innerHTML = `
+        <div class="topo-scroll">
+          <div class="empty-list" style="margin:auto">${esc(tr('noMatches'))}</div>
+        </div>
+        <button id="openTimelineBtn" class="btn-outline topo-float-btn" type="button">${esc(tr('openTimeline'))}</button>
+      `;
+      return;
     }
 
-    const spanOf = new Map();
-    const depthOf = new Map();
-    let maxDepth = 0;
-    const measure = (id, depth) => {
-      depthOf.set(id, depth);
-      if (depth > maxDepth) maxDepth = depth;
-      const kids = childrenOf.get(id) || [];
-      if (!kids.length) {
-        spanOf.set(id, 1);
-        return 1;
-      }
-      let total = 0;
-      for (const k of kids) total += measure(k.id, depth + 1);
-      spanOf.set(id, total);
-      return total;
-    };
+    const visibleIds = new Set(visibleAgents.map(a => a.id));
+    const visibleParentOf = new Map();
+    const childrenOf = new Map(visibleAgents.map(a => [a.id, []]));
+    const roots = [];
 
-    const totalUnits = Math.max(1, measure(root.id, 0));
-    const slotW = 248;
-    const padX = 24;
-    const requiredW = totalUnits * slotW + padX * 2;
-    const W = Math.max(800, requiredW);
-    const minW = Math.max(580, requiredW);
-    const topY = 92;
-    const levelGap = 176;
-    const bottomPad = 112;
-    const H = Math.max(430, topY + maxDepth * levelGap + bottomPad);
+    for (const a of visibleAgents) {
+      let cur = fullParentOf.get(a.id);
+      let foundParent = null;
+      const seen = new Set([a.id]);
+      while (cur && !seen.has(cur)) {
+        seen.add(cur);
+        if (visibleIds.has(cur)) {
+          foundParent = cur;
+          break;
+        }
+        cur = fullParentOf.get(cur);
+      }
+      if (foundParent) {
+        visibleParentOf.set(a.id, foundParent);
+        childrenOf.get(foundParent).push(a);
+      } else {
+        roots.push(a);
+      }
+    }
+    topoParentOf = visibleParentOf;
+
+    const nodeW = 300;
+    const baseLeft = 36;
+    const indent = 56;
+    const padRight = 36;
+    const topPad = 24;
+    const bottomPad = 64;
+    const gapY = 18;
+    const estH = a => 88 + (a.context && (a.context.window || a.context.used) ? 26 : 0) + (a.pwd ? 24 : 0);
+
     const positions = {};
-
-    const place = (id, leftX, rightX) => {
-      const depth = depthOf.get(id) || 0;
-      positions[id] = { x: (leftX + rightX) / 2, y: topY + depth * levelGap, depth };
-      const kids = childrenOf.get(id) || [];
-      if (!kids.length) return;
-      const totalSpan = kids.reduce((acc, k) => acc + (spanOf.get(k.id) || 1), 0);
-      let cursor = leftX;
-      for (const k of kids) {
-        const w = (rightX - leftX) * ((spanOf.get(k.id) || 1) / totalSpan);
-        place(k.id, cursor, cursor + w);
-        cursor += w;
-      }
+    let maxDepth = 0;
+    let cursorY = topPad;
+    const placed = new Set();
+    const visit = (a, depth) => {
+      if (placed.has(a.id)) return;
+      placed.add(a.id);
+      if (depth > maxDepth) maxDepth = depth;
+      const h = estH(a);
+      const left = baseLeft + depth * indent;
+      positions[a.id] = { left, x: left + nodeW / 2, y: cursorY + h / 2, h, depth };
+      cursorY += h + gapY;
+      for (const kid of childrenOf.get(a.id) || []) visit(kid, depth + 1);
     };
-    place(root.id, padX, W - padX);
+    for (const r of roots) visit(r, 0);
+    for (const a of visibleAgents) visit(a, 0);
 
-    const ancestorEdges = new Set();
-    const markAncestors = id => {
-      let cur = id;
-      while (cur && parentOf.has(cur)) {
-        const p = parentOf.get(cur);
-        ancestorEdges.add(`${p}->${cur}`);
-        cur = p;
-      }
-    };
-    if (hoveredTopoId) markAncestors(hoveredTopoId);
-    if (data.selected) markAncestors(data.selected);
+    const W = Math.max(560, baseLeft + maxDepth * indent + nodeW + padRight);
+    const H = Math.max(360, cursorY - gapY + bottomPad);
 
+    const ancestorEdges = computeAncestorEdges(visibleParentOf);
     let edgesSvg = '';
-    for (const a of agents) {
-      if (a.id === root.id) continue;
-      const pId = parentOf.get(a.id);
+    for (const a of visibleAgents) {
+      const pId = visibleParentOf.get(a.id);
+      if (!pId) continue;
       const src = positions[pId];
       const dst = positions[a.id];
       if (!src || !dst) continue;
-      const startX = src.x;
-      const startY = src.y + 62;
-      const endX = dst.x;
-      const endY = dst.y - 62;
-      let d;
-      if (Math.abs(startX - endX) < 1) {
-        d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} L ${endX.toFixed(1)} ${endY.toFixed(1)}`;
-      } else {
-        const midY = (startY + endY) / 2;
-        d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${startX.toFixed(1)} ${midY.toFixed(1)}, ${endX.toFixed(1)} ${midY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
-      }
+      const trunkX = src.left + 26;
+      const endX = dst.left + 4;
+      const turnR = Math.min(14, Math.max(0, (dst.y - src.y) / 2), Math.max(0, (endX - trunkX) / 2));
+      const d = turnR > 0
+        ? `M ${trunkX.toFixed(1)} ${src.y.toFixed(1)} L ${trunkX.toFixed(1)} ${(dst.y - turnR).toFixed(1)} Q ${trunkX.toFixed(1)} ${dst.y.toFixed(1)} ${(trunkX + turnR).toFixed(1)} ${dst.y.toFixed(1)} L ${endX.toFixed(1)} ${dst.y.toFixed(1)}`
+        : `M ${trunkX.toFixed(1)} ${src.y.toFixed(1)} L ${trunkX.toFixed(1)} ${dst.y.toFixed(1)} L ${endX.toFixed(1)} ${dst.y.toFixed(1)}`;
       const hi = ancestorEdges.has(`${pId}->${a.id}`) || hoveredTopoId === pId;
       edgesSvg += `<path class="topo-edge ${hi ? 'active-path' : ''}" data-edge-from="${esc(pId)}" data-edge-to="${esc(a.id)}" d="${d}"/>`;
       if (a.state === 0) {
@@ -988,7 +1045,7 @@
 
     const nodeHtml = a => {
       const p = positions[a.id];
-      const isRoot = a.id === root.id;
+      const isRoot = !visibleParentOf.has(a.id);
       const isSel = a.id === data.selected;
       const frozenOther = !liveEnabled && !isSel;
       const sk = STATE_KEYS[a.state] || 'idle';
@@ -1025,16 +1082,20 @@
       </button>`;
     };
 
-    const canvasStyle = W > 800
-      ? `height:${H}px;width:${W}px;min-width:${W}px;max-width:none`
-      : `height:${H}px;min-width:${minW}px`;
+    const canvasStyle = `width:${W}px;min-width:${W}px;height:${H}px`;
+    const canvasInner = `<svg class="topo-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${edgesSvg}</svg>${visibleAgents.map(nodeHtml).join('')}`;
+    const existingCanvas = topologyView.querySelector?.('.topo-canvas');
+    if (existingCanvas && existingCanvas.tagName) {
+      existingCanvas.setAttribute?.('style', canvasStyle);
+      existingCanvas.innerHTML = canvasInner;
+      const btn = topologyView.querySelector?.('#openTimelineBtn');
+      if (btn) btn.textContent = tr('openTimeline');
+      return;
+    }
 
     topologyView.innerHTML = `
       <div class="topo-scroll">
-        <div class="topo-canvas" style="${canvasStyle}">
-          <svg class="topo-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${edgesSvg}</svg>
-          ${agents.map(nodeHtml).join('')}
-        </div>
+        <div class="topo-canvas" style="${canvasStyle}">${canvasInner}</div>
       </div>
       <button id="openTimelineBtn" class="btn-outline topo-float-btn" type="button">${esc(tr('openTimeline'))}</button>
     `;
@@ -1634,6 +1695,7 @@
       searchQuery = e.target?.value ?? searchInput.value ?? '';
       searchClear?.classList?.toggle('visible', searchQuery.length > 0);
       renderSidebar();
+      if (viewMode === 'topology') renderTopology();
     };
   }
 
@@ -1646,6 +1708,7 @@
       }
       searchClear.classList?.remove('visible');
       renderSidebar();
+      if (viewMode === 'topology') renderTopology();
     };
   }
 
@@ -1655,6 +1718,7 @@
       if (!btn) return;
       statusFilter = btn.dataset.filter;
       renderSidebar();
+      if (viewMode === 'topology') renderTopology();
     };
   }
 
@@ -1694,7 +1758,13 @@
         const next = node ? node.dataset.topoId : null;
         if (next !== hoveredTopoId) {
           hoveredTopoId = next;
-          renderTopology();
+          updateTopologyHighlight();
+        }
+      });
+      topologyView.addEventListener('pointerleave', () => {
+        if (hoveredTopoId !== null) {
+          hoveredTopoId = null;
+          updateTopologyHighlight();
         }
       });
     }

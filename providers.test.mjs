@@ -456,3 +456,89 @@ test('collectProviderAgents times out hung providers, deduplicates in-flight cal
   const hungMsgs = await withTimeout(new Promise(() => {}), 30, []);
   assert.deepEqual(hungMsgs, []);
 });
+
+test('pi provider reads POTS_CHILD env var and preserves parent after exit', async t => {
+  const home = makeTmp(t);
+  let procs = [{ pid: 3001, ppid: 99, args: 'pi --no-session' }];
+  const provider = createPiProvider({
+    sessionsDir: join(home, '.pi', 'agent', 'sessions'),
+    scanProcesses: async () => procs,
+    readCwds: async () => new Map([[3001, home]]),
+    readOpenSessions: async () => new Map(),
+    readPotsChildren: async () => new Map([[3001, 'c1']]),
+    now: () => Date.now()
+  });
+
+  const ctx = { home, lookupContextWindow: () => 200000 };
+  const live = await provider.discover(ctx);
+  assert.equal(live.length, 1);
+  assert.equal(live[0].parent, 'c1');
+
+  procs = [];
+  const exited = await provider.discover(ctx);
+  assert.equal(exited.length, 1);
+  assert.equal(exited[0].state, 1);
+  assert.equal(exited[0].parent, 'c1');
+});
+
+test('pi provider collapses thin wrapper/shim parent pi process without explicit session', async t => {
+  const home = makeTmp(t);
+  const provider = createPiProvider({
+    sessionsDir: join(home, '.pi', 'agent', 'sessions'),
+    scanProcesses: async () => [
+      { pid: 4001, ppid: 1, args: 'pi' },
+      { pid: 4002, ppid: 4001, args: 'node /usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.js' }
+    ],
+    readCwds: async () => new Map([[4001, home], [4002, home]]),
+    readOpenSessions: async () => new Map(),
+    readPotsChildren: async () => new Map([[4002, 'c2']]),
+    now: () => Date.now()
+  });
+
+  const list = await provider.discover({ home, lookupContextWindow: () => 200000 });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, 'pi-4002');
+  assert.equal(list[0].parent, 'c2');
+});
+
+test('pi provider protects exited session files from fuzzy stealing and drops stale exited entry on explicit reclaim', async t => {
+  const home = makeTmp(t);
+  const sessionsDir = join(home, '.pi', 'agent', 'sessions');
+  const cwd = '/work/reuse';
+  const cwdDir = join(sessionsDir, encodePiCwd(cwd));
+  mkdirSync(cwdDir, { recursive: true });
+  const s1 = join(cwdDir, '2026-12-28_s1.jsonl');
+  const ts = '2026-12-28T10:00:00.000Z';
+  writeJsonl(s1, [
+    { type: 'session', version: 3, id: 's1', timestamp: ts, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: ts, message: { role: 'user', content: 'First run' } }
+  ]);
+
+  let procs = [{ pid: 1001, ppid: 1, args: 'pi' }];
+  const provider = createPiProvider({
+    sessionsDir,
+    scanProcesses: async () => procs,
+    readCwds: async () => new Map(procs.map(p => [p.pid, cwd])),
+    readOpenSessions: async () => new Map(),
+    now: () => Date.now()
+  });
+  const ctx = { home, lookupContextWindow: () => 200000 };
+
+  // Tick 1: 1001 gets s1
+  let list = await provider.discover(ctx);
+  assert.equal(list.find(a => a.id === 'pi-1001').conversationId, 'pi:s1');
+
+  // Tick 2: 1001 exits, new 2002 starts without explicit flags -> must NOT fuzzy-steal s1
+  procs = [{ pid: 2002, ppid: 1, args: 'pi' }];
+  list = await provider.discover(ctx);
+  assert.equal(list.find(a => a.id === 'pi-1001').conversationId, 'pi:s1');
+  assert.equal(list.find(a => a.id === 'pi-1001').state, 1);
+  assert.equal(list.find(a => a.id === 'pi-2002').conversationId, 'pi:2002');
+
+  // Tick 3: 2003 explicitly attaches to s1 -> stale exited 1001 must be removed
+  procs = [{ pid: 2003, ppid: 1, args: `pi --session ${s1}` }];
+  list = await provider.discover(ctx);
+  assert.equal(list.filter(a => a.conversationId === 'pi:s1').length, 1);
+  assert.equal(list.find(a => a.conversationId === 'pi:s1').id, 'pi-2003');
+  assert.equal(list.find(a => a.id === 'pi-1001'), undefined);
+});

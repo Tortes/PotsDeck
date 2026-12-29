@@ -379,7 +379,7 @@ test('pausing live stream freezes view and blocks switching until resumed',async
  assert.match(el('sessionHeader').innerHTML,/>c2</)
 })
 
-test('topology keeps 3-sibling min-width, pins openTimelineBtn outside scroll wrapper, and dedupes paused dblclick toast',async()=>{
+test('topology lays out 3 siblings vertically in one column, pins openTimelineBtn outside scroll wrapper, and dedupes paused dblclick toast',async()=>{
  const data={
   id:'ada',
   version:'0.9.14',
@@ -399,7 +399,15 @@ test('topology keeps 3-sibling min-width, pins openTimelineBtn outside scroll wr
 
  el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
  const topoHtml=el('topologyView').innerHTML
- assert.match(topoHtml,/class="topo-canvas" style="[^"]*min-width:792px/)
+ const posOf=id=>{
+  const m=topoHtml.match(new RegExp(`data-topo-id="${id}"[^>]*style="[^"]*left:([0-9.]+)%;top:([0-9.]+)%`))
+  return m?{left:Number(m[1]),top:Number(m[2])}:null
+ }
+ const pMain=posOf('Main'),p1=posOf('c1'),p2=posOf('c2'),p3=posOf('c3')
+ assert.ok(pMain&&p1&&p2&&p3)
+ assert.ok(pMain.top<p1.top&&p1.top<p2.top&&p2.top<p3.top,'expected vertical DFS order Main < c1 < c2 < c3')
+ assert.equal(p1.left,p2.left,'expected sibling c1 and c2 in same indented column')
+ assert.equal(p2.left,p3.left,'expected sibling c2 and c3 in same indented column')
  const scrollOpen=topoHtml.indexOf('class="topo-scroll"')
  const btnIdx=topoHtml.indexOf('id="openTimelineBtn"')
  assert.ok(scrollOpen>=0&&btnIdx>scrollOpen,'expected #openTimelineBtn after .topo-scroll')
@@ -449,4 +457,59 @@ test('local pi agent shows kind pill and PID while staying strictly read-only ev
  // Topology should also display kind-pill
  el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
  assert.match(el('topologyView').innerHTML,/class="kind-pill">pi</)
+})
+
+test('topology respects left-rail status filters and connects nearest visible ancestor',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:true,
+  selected:'c1',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5},
+   {id:'c1',conversationId:'2',title:'Running parent',model:'GPT-5',state:0,parent:'Main'},
+   {id:'c2',conversationId:'3',title:'Done middle',model:'GPT-5',state:1,parent:'c1'},
+   {id:'pi-1',conversationId:'pi:1',title:'Running grandchild',model:'GPT-5',state:0,kind:'pi',parent:'c2'},
+   {id:'c3',conversationId:'4',title:'Waiting node',model:'GPT-5',state:2,parent:'Main'}
+  ],
+  messages:[]
+ }
+ const {el}=createMockApp(async()=>sseResponse(data),'c1')
+ await flush()
+
+ el('viewSwitcher').onclick({target:{closest:()=>({dataset:{view:'topology'}})}})
+ // Filter to Running only: Main (idle), c2 (done), c3 (wait) must be hidden; c1 -> pi-1 must connect directly
+ el('filterChips').onclick({target:{closest:()=>({dataset:{filter:'run'}})}})
+ const runHtml=el('topologyView').innerHTML
+ assert.match(runHtml,/data-topo-id="c1"/)
+ assert.match(runHtml,/data-topo-id="pi-1"/)
+ assert.doesNotMatch(runHtml,/data-topo-id="Main"/)
+ assert.doesNotMatch(runHtml,/data-topo-id="c2"/)
+ assert.doesNotMatch(runHtml,/data-topo-id="c3"/)
+ assert.match(runHtml,/data-edge-from="c1" data-edge-to="pi-1"/)
+
+ // Filter to Fail when no failed nodes exist -> empty state
+ el('filterChips').onclick({target:{closest:()=>({dataset:{filter:'fail'}})}})
+ assert.match(el('topologyView').innerHTML,/empty-list/)
+ assert.doesNotMatch(el('topologyView').innerHTML,/data-topo-id=/)
+})
+
+test('railFooter deduplicates token and cost totals across shared conversationId',async()=>{
+ const data={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:false,
+  selected:'Main',
+  agents:[
+   {id:'Main',title:'Atlas',conversationId:'1',model:'Claude',state:5,usage:{total:1000,cost:0.10}},
+   {id:'pi-100',title:'First',conversationId:'pi:shared',model:'gpt-5',state:0,kind:'pi',usage:{total:2000,cost:0.20}},
+   {id:'pi-200',title:'Second',conversationId:'pi:shared',model:'gpt-5',state:1,kind:'pi',usage:{total:2000,cost:0.20}}
+  ],
+  messages:[]
+ }
+ const {el}=createMockApp(async()=>sseResponse(data),'Main')
+ await flush()
+ assert.match(el('railFooter').innerHTML,/>3k · \$0\.30</)
 })
