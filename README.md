@@ -10,6 +10,7 @@ Watch multi-agent execution timelines, inspect structured tool calls and live to
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-15803d?style=flat-square)
 ![Localhost Only](https://img.shields.io/badge/bind-127.0.0.1-2563eb?style=flat-square)
 ![Bilingual](https://img.shields.io/badge/UI-EN%20%7C%20%E4%B8%AD%E6%96%87-52525b?style=flat-square)
+![License: MIT](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)
 
 <br />
 
