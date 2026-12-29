@@ -27,6 +27,7 @@ Watch multi-agent execution timelines, inspect structured tool calls and live to
 - **Real-Time Telemetry** — 4-segment token donut ring (`Input`, `Output`, `Cache read`, `Cache write`), live throughput sparkline, elapsed timers, and per-agent cost breakdowns.
 - **Command Palette (`⌘K` / `Ctrl+K`)** — Fuzzy-jump across agents and toggle views, control mode, live streaming, theme, or language without leaving the keyboard.
 - **Non-Blocking Control** — Opt-in `--control` mode with an emerald engagement indicator, per-agent draft persistence, non-blocking toasts, and two-step inline confirmation for `Interrupt` / `Stop`.
+- **Local `pi` & Read-Only Adapters** — Automatically monitors local `pi` processes and JSONL session trees alongside Pots, plus zero-code external JSON manifests and JS providers (strictly read-only; only Pots `children` can be controlled).
 
 <table>
   <tr>
@@ -48,7 +49,7 @@ Watch multi-agent execution timelines, inspect structured tool calls and live to
 No `npm install`, no build step, and no Pi extension or bot config changes required. Run on the Pots host with Node.js 24+:
 
 ```sh
-# Read-only observation
+# Read-only observation (includes local pi process monitoring by default)
 node monitor.mjs --bot ada
 
 # Enable child control (send / interrupt / stop)
@@ -56,6 +57,10 @@ node monitor.mjs --bot ada --control
 
 # Pin a port so language & theme preferences persist
 node monitor.mjs --bot ada --control --port 8787
+
+# Configure local pi monitoring & custom read-only external agents
+node monitor.mjs --bot ada --no-pi
+node monitor.mjs --bot ada --pi-recent 30 --external-dir /tmp/my-agents --provider ./my-provider.mjs
 ```
 
 Open the full URL printed in the terminal (including the `#key` fragment).
@@ -70,7 +75,7 @@ node monitor.mjs --bot ada --port 8787
 ssh -N -L 8787:127.0.0.1:8787 user@host
 ```
 
-> **中文快速上手**：在运行 Pots 的机器上使用 Node.js 24+ 执行上述命令即可（只有一个 Bot 时可省略 `--bot ada`；也支持通过 `POTS_HOME` 指定目录）。务必打开终端打印的**完整链接**（包含 `#` 后的密钥）。`Ctrl+C` 停止，直接删除目录即可卸载。
+> **中文快速上手**：在运行 Pots 的机器上使用 Node.js 24+ 执行上述命令即可（只有一个 Bot 时可省略 `--bot ada`；也支持通过 `POTS_HOME` 指定目录）。务必打开终端打印的**完整链接**（包含 `#` 后的密钥）。`Ctrl+C` 停止，直接删除目录即可卸载。自定义 Agent 接入详见 [docs/custom-agents.md](docs/custom-agents.md)。
 
 ---
 
@@ -91,7 +96,7 @@ ssh -N -L 8787:127.0.0.1:8787 user@host
 - Enforces `Host` / `Origin` checks, bearer token auth, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, and a strict CSP (`default-src 'self'`).
 - Extracts the `#key` token from the URL fragment into `sessionStorage` and immediately scrubs the address bar with `history.replaceState`.
 - Opens `bot.sqlite` in read-only mode.
-- Guards `/task` mutations with `conversationId` matching (`409` on mismatch) and zero automatic write retries.
+- Guards `/task` mutations with `conversationId` matching (`409` on mismatch) and zero automatic write retries. Non-child agents (`Main`, local `pi`, external manifests, custom providers) are strictly read-only.
 - All dynamic output, Markdown, and syntax-highlighted tokens are HTML-escaped prior to rendering.
 
 ---
@@ -99,10 +104,11 @@ ssh -N -L 8787:127.0.0.1:8787 user@host
 ## Scope & Verification
 
 - Standalone application plugin following the [Pots plugins spec](https://github.com/Crokily/pi-durable-bot/blob/main/docs/plugins.md).
-- **Compatibility**: Pots `0.9.13` supports observation; control requires a version exposing `task` via `GET /tools` (otherwise the console stays read-only). `Main` is always read-only.
-- **Stream**: Polls `/status` and `/children` roughly every `1.5s` per connected tab and pushes changed snapshots over SSE. Shows the latest `80` entries per conversation (first model message per record, text/tool blocks truncated at 3,000 chars each end).
+- **Compatibility**: Pots `0.9.13` supports observation; control requires a version exposing `task` via `GET /tools` (otherwise the console stays read-only). Only active Pots `children` are controllable; `Main`, local `pi`, and custom external agents are always read-only.
+- **Custom Agents**: See [docs/custom-agents.md](docs/custom-agents.md) for local `pi` options, declarative JSON manifests (`~/.pots/bots/<bot>/external-agents/` / `--external-dir`), and JS provider plugins (`--provider`).
+- **Stream**: Polls `/status` and `/children` roughly every `1.5s` per connected tab and pushes changed snapshots over SSE. Shows the latest `80` entries per conversation (text/tool blocks truncated at 3,000 chars each end).
 - **Telemetry**: Token totals include cached reads/writes; `Last call` reflects the latest recorded call rather than remaining context window; cost is the recorded estimate.
 
 ```sh
-node --test test.mjs ui.test.mjs
+node --test test.mjs ui.test.mjs providers.test.mjs
 ```

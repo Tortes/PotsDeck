@@ -46,7 +46,7 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  await once(bot,'listening')
  t.after(()=>{bot.close();db.close();rmSync(home,{recursive:true,force:true})})
  for(const control of [false,true]){
- const proc=spawn(process.execPath,['monitor.mjs',...(control?['--control']:[])],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
+ const proc=spawn(process.execPath,['monitor.mjs','--no-pi',...(control?['--control']:[])],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
  try{
  const url=new URL(String((await once(proc.stdout,'data'))[0]).trim())
  const origin=url.origin,headers={Authorization:'Bearer '+url.hash.slice(1),Origin:origin}
@@ -86,4 +86,63 @@ test('socket, stream and control boundaries',{timeout:30000},async t=>{
  }
  }finally{proc.kill();await once(proc,'exit')}
  }
+})
+
+test('external agents are streamed read-only and blocked from POST /task',{timeout:30000},async t=>{
+ const home=mkdtempSync(join(tmpdir(),'pots-ext-'))
+ const dir=join(home,'bots','ada')
+ const extDir=join(home,'external')
+ mkdirSync(dir,{recursive:true})
+ mkdirSync(extDir,{recursive:true})
+ const db=new DatabaseSync(join(dir,'bot.sqlite'))
+ db.exec('CREATE TABLE pi_entries(id INTEGER PRIMARY KEY,conversation_id INTEGER,record TEXT)')
+ const {writeFileSync}=await import('node:fs')
+ writeFileSync(join(extDir,'codex.json'),JSON.stringify({
+  id:'ext-codex-1',
+  kind:'codex',
+  title:'External codex',
+  state:'running',
+  pid:process.pid,
+  controllable:true,
+  pwd:'/tmp/ext-repo',
+  messages:[{id:'e1',role:'assistant',text:'hello from external agent'}]
+ }))
+ const calls=[]
+ const bot=createServer(async(req,res)=>{
+  let result
+  if(req.url==='/status')result={name:'Ada',version:'test',model:'pi-test'}
+  if(req.url==='/context')result={used:1000,window:200000}
+  if(req.url==='/children')result={children:[{id:'c1',conversationId:'2',title:'Child',since:123}]}
+  if(req.url==='/tools')result={tools:[{name:'task'}]}
+  if(req.url==='/tools/call'){let s='';for await(const c of req)s+=c;calls.push(JSON.parse(s));result='OK'}
+  res.end(JSON.stringify({ok:true,result}))
+ })
+ const win=process.platform==='win32'
+ const name='pots-'+createHash('sha256').update(win?dir.toLowerCase():dir).digest('hex').slice(0,16)
+ const sock=join(dir,'control.sock')
+ bot.listen(win?'\\\\.\\pipe\\'+name:Buffer.byteLength(sock)<100?sock:join(tmpdir(),name+'.sock'))
+ await once(bot,'listening')
+ t.after(()=>{bot.close();db.close();rmSync(home,{recursive:true,force:true})})
+
+ const proc=spawn(process.execPath,['monitor.mjs','--control','--no-pi','--external-dir',extDir],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
+ try{
+  const url=new URL(String((await once(proc.stdout,'data'))[0]).trim())
+  const origin=url.origin,headers={Authorization:'Bearer '+url.hash.slice(1),Origin:origin}
+  const r=await fetch(origin+'/events?child=ext-codex-1',{headers})
+  const reader=r.body.pipeThrough(new TextDecoderStream()).getReader()
+  const data=JSON.parse((await reader.read()).value.slice(6))
+  await reader.cancel()
+  assert.equal(data.writable,true)
+  assert.equal(data.selected,'ext-codex-1')
+  const c1=data.agents.find(a=>a.id==='c1')
+  const ext=data.agents.find(a=>a.id==='ext-codex-1')
+  assert.equal(c1.controllable,true)
+  assert.equal(ext.controllable,false)
+  assert.equal(ext.kind,'codex')
+  assert.equal(ext.pwd,'/tmp/ext-repo')
+  assert.equal(data.messages[0].text,'hello from external agent')
+  const res=await fetch(origin+'/task',{method:'POST',headers,body:JSON.stringify({action:'send',child:'ext-codex-1',cid:ext.conversationId,message:'hijack'})})
+  assert.ok(res.status===409||res.status===403)
+  assert.equal(calls.length,0)
+ }finally{proc.kill();await once(proc,'exit')}
 })
