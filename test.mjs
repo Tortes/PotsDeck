@@ -110,6 +110,8 @@ test('external agents are streamed read-only and blocked from POST /task',{timeo
   messages:[{id:'e1',role:'assistant',text:'hello from external agent'}]
  }))
  const calls=[]
+ const hangFile=join(home,'hang-provider.mjs')
+ writeFileSync(hangFile,`export default { name: 'hang', discover() { return new Promise(() => {}); } };\n`)
  const bot=createServer(async(req,res)=>{
   let result
   if(req.url==='/status')result={name:'Ada',version:'test',model:'pi-test'}
@@ -126,7 +128,7 @@ test('external agents are streamed read-only and blocked from POST /task',{timeo
  await once(bot,'listening')
  t.after(()=>{bot.close();db.close();rmSync(home,{recursive:true,force:true})})
 
- const proc=spawn(process.execPath,['monitor.mjs','--control','--no-pi','--external-dir',extDir],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
+ const proc=spawn(process.execPath,['monitor.mjs','--control','--no-pi','--external-dir',extDir,'--provider',hangFile],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
  try{
   const url=new URL(String((await once(proc.stdout,'data'))[0]).trim())
   assert.equal(url.hash,'')

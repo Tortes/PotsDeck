@@ -8,7 +8,8 @@ import { createPiProvider, isPiProcess, parsePiArgs } from './providers/pi.mjs';
 import {
   collectProviderAgents,
   createExternalDirProvider,
-  loadCustomProviders
+  loadCustomProviders,
+  withTimeout
 } from './providers/registry.mjs';
 
 function makeTmp(t, prefix = 'potsdeck-prov-') {
@@ -297,4 +298,161 @@ test('loadCustomProviders and collectProviderAgents isolate errors and guard ID 
   assert.equal(agents[0]._getMessages()[0].text, 'hi');
   assert.equal(agents[1].id, 'codex-c1');
   assert.equal(agents[1].controllable, false);
+});
+
+test('pi provider reserves explicit --session bindings before fuzzy --session-dir in any scan order', async t => {
+  const dir = makeTmp(t);
+  const oldFile = join(dir, 'old.jsonl');
+  const ts = '2026-12-28T10:00:00.000Z';
+  writeJsonl(oldFile, [
+    { type: 'session', version: 3, id: 'old', timestamp: ts, cwd: dir },
+    { type: 'message', id: 'u1', parentId: null, timestamp: ts, message: { role: 'user', content: 'Old session' } }
+  ]);
+
+  for (const order of [
+    [
+      { pid: 101, ppid: 1, args: `pi --session-dir ${dir}` },
+      { pid: 102, ppid: 1, args: `pi --session ${oldFile}` }
+    ],
+    [
+      { pid: 102, ppid: 1, args: `pi --session ${oldFile}` },
+      { pid: 101, ppid: 1, args: `pi --session-dir ${dir}` }
+    ]
+  ]) {
+    const provider = createPiProvider({
+      sessionsDir: dir,
+      scanProcesses: async () => order,
+      readCwds: async () => new Map([[101, dir], [102, dir]]),
+      readOpenSessions: async () => new Map(),
+      now: () => Date.now()
+    });
+    const agents = await provider.discover({ home: dir, lookupContextWindow: () => 200000 });
+    const a101 = agents.find(a => a.id === 'pi-101');
+    const a102 = agents.find(a => a.id === 'pi-102');
+    assert.equal(a102.conversationId, 'pi:old');
+    assert.equal(a101.conversationId, 'pi:101');
+  }
+});
+
+test('pi provider retains sticky session bindings when file mtimeMs reverses', async t => {
+  const home = makeTmp(t);
+  const sessionsDir = join(home, '.pi', 'agent', 'sessions');
+  const cwd = '/work/sticky';
+  const cwdDir = join(sessionsDir, encodePiCwd(cwd));
+  mkdirSync(cwdDir, { recursive: true });
+
+  const oldTs = Date.now() - 60_000;
+  const fileA = join(cwdDir, '2026-12-28_sessA.jsonl');
+  const fileB = join(cwdDir, '2026-12-28_sessB.jsonl');
+  writeJsonl(fileA, [
+    { type: 'session', version: 3, id: 'sessA', timestamp: oldTs, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: oldTs, message: { role: 'user', content: 'A' } }
+  ]);
+  writeJsonl(fileB, [
+    { type: 'session', version: 3, id: 'sessB', timestamp: oldTs, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: oldTs, message: { role: 'user', content: 'B' } }
+  ]);
+  utimesSync(fileA, new Date(oldTs), new Date(oldTs));
+  utimesSync(fileB, new Date(oldTs - 10_000), new Date(oldTs - 10_000));
+
+  const provider = createPiProvider({
+    sessionsDir,
+    scanProcesses: async () => [
+      { pid: 101, ppid: 1, args: 'pi' },
+      { pid: 102, ppid: 1, args: 'pi' }
+    ],
+    readCwds: async () => new Map([[101, cwd], [102, cwd]]),
+    readOpenSessions: async () => new Map(),
+    now: () => Date.now()
+  });
+
+  const ctx = { home, lookupContextWindow: () => 200000 };
+  const first = await provider.discover(ctx);
+  const cid101 = first.find(a => a.id === 'pi-101').conversationId;
+  const cid102 = first.find(a => a.id === 'pi-102').conversationId;
+  assert.notEqual(cid101, cid102);
+
+  // Reverse mtimes so fileB is now newer than fileA
+  utimesSync(fileA, new Date(oldTs - 15_000), new Date(oldTs - 15_000));
+  utimesSync(fileB, new Date(oldTs + 5_000), new Date(oldTs + 5_000));
+
+  const second = await provider.discover(ctx);
+  assert.equal(second.find(a => a.id === 'pi-101').conversationId, cid101);
+  assert.equal(second.find(a => a.id === 'pi-102').conversationId, cid102);
+});
+
+test('pi provider preserves live processes on scan failure and purges stale exited entries on recovery', async t => {
+  const home = makeTmp(t);
+  let mode = 'live';
+  const provider = createPiProvider({
+    sessionsDir: join(home, '.pi', 'agent', 'sessions'),
+    scanProcesses: async () => {
+      if (mode === 'throw') throw new Error('ps timeout');
+      if (mode === 'null') return null;
+      if (mode === 'empty') return [];
+      return [{ pid: 101, ppid: 1, args: 'pi --no-session' }];
+    },
+    readCwds: async () => new Map([[101, home]]),
+    readOpenSessions: async () => new Map(),
+    now: () => Date.now()
+  });
+
+  const ctx = { home, lookupContextWindow: () => 200000 };
+  // Tick 1: live
+  let list = await provider.discover(ctx);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, 'pi-101');
+  assert.equal(list[0].state, 0);
+
+  // Tick 2: scan throws -> must keep live pi-101, no exited copy
+  mode = 'throw';
+  list = await provider.discover(ctx);
+  assert.equal(list.filter(a => a.id === 'pi-101').length, 1);
+  assert.equal(list[0].state, 0);
+
+  // Tick 3: scan returns null -> must still keep live pi-101
+  mode = 'null';
+  list = await provider.discover(ctx);
+  assert.equal(list.filter(a => a.id === 'pi-101').length, 1);
+  assert.equal(list[0].state, 0);
+
+  // Tick 4: genuine empty scan -> transitions pi-101 to exited (done)
+  mode = 'empty';
+  list = await provider.discover(ctx);
+  assert.equal(list.filter(a => a.id === 'pi-101').length, 1);
+  assert.equal(list[0].state, 1);
+
+  // Tick 5: pi-101 appears live again -> stale exited record must be purged
+  mode = 'live';
+  list = await provider.discover(ctx);
+  assert.equal(list.filter(a => a.id === 'pi-101').length, 1);
+  assert.equal(list[0].state, 0);
+});
+
+test('collectProviderAgents times out hung providers, deduplicates in-flight calls, and withTimeout guards getMessages', async () => {
+  let hungCalls = 0;
+  const hungProvider = {
+    name: 'hung',
+    discover() {
+      hungCalls += 1;
+      return new Promise(() => {});
+    }
+  };
+  const okProvider = {
+    name: 'ok',
+    async discover() {
+      return [{ id: 'healthy-1', kind: 'custom', state: 'running', title: 'Healthy' }];
+    }
+  };
+
+  const first = await collectProviderAgents([hungProvider, okProvider], { lookupContextWindow: () => null }, new Set(), { timeoutMs: 40 });
+  const second = await collectProviderAgents([hungProvider, okProvider], { lookupContextWindow: () => null }, new Set(), { timeoutMs: 40 });
+  assert.equal(first.length, 1);
+  assert.equal(first[0].id, 'healthy-1');
+  assert.equal(second.length, 1);
+  assert.equal(second[0].id, 'healthy-1');
+  assert.equal(hungCalls, 1, 'hung provider discover() should not accumulate while still pending');
+
+  const hungMsgs = await withTimeout(new Promise(() => {}), 30, []);
+  assert.deepEqual(hungMsgs, []);
 });

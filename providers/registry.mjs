@@ -189,17 +189,44 @@ export async function loadCustomProviders(paths = [], ctx = {}) {
   return loaded;
 }
 
-export async function collectProviderAgents(providers = [], ctx = {}, reservedIds = new Set()) {
+export function withTimeout(promise, ms, fallback) {
+  let timer;
+  const guard = new Promise(resolve => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    guard
+  ]).finally(() => clearTimeout(timer));
+}
+
+const inFlightByProvider = new WeakMap();
+
+export async function collectProviderAgents(providers = [], ctx = {}, reservedIds = new Set(), { timeoutMs = 1500 } = {}) {
+  const validProviders = (providers || []).filter(p => p && typeof p.discover === 'function');
+  const getOrStart = provider => {
+    if (inFlightByProvider.has(provider)) return inFlightByProvider.get(provider);
+    const task = Promise.resolve()
+      .then(() => provider.discover(ctx))
+      .catch(() => [])
+      .finally(() => {
+        if (inFlightByProvider.get(provider) === task) {
+          inFlightByProvider.delete(provider);
+        }
+      });
+    inFlightByProvider.set(provider, task);
+    return task;
+  };
+
+  const batches = await Promise.all(
+    validProviders.map(provider => withTimeout(getOrStart(provider), timeoutMs, []))
+  );
+
   const usedIds = new Set(reservedIds);
   const result = [];
-  for (const provider of providers) {
-    if (!provider || typeof provider.discover !== 'function') continue;
-    let items;
-    try {
-      items = await provider.discover(ctx);
-    } catch {
-      continue;
-    }
+  for (let pi = 0; pi < validProviders.length; pi++) {
+    const provider = validProviders[pi];
+    const items = batches[pi];
     if (!Array.isArray(items)) continue;
     for (const raw of items) {
       if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id.trim()) continue;

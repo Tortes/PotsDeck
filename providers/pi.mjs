@@ -197,7 +197,7 @@ async function defaultScanProcesses() {
     }
     return procs;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -288,41 +288,40 @@ function listJsonlFiles(dir) {
   }
 }
 
-function findSessionForProc(proc, cwd, openMap, sessionsDir, assignedFiles, home) {
+function resolveSessionFolder(proc, cwd, sessionsDir, home) {
+  if (proc.flags.sessionDir) {
+    return resolve(cwd || process.cwd(), expandHome(proc.flags.sessionDir, home));
+  }
+  return sessionsDir && cwd ? join(sessionsDir, encodePiCwd(cwd)) : null;
+}
+
+function findExplicitSession(proc, cwd, openMap, sessionsDir, home) {
   if (proc.flags.noSession) return null;
   if (proc.flags.session) {
     const candidate = resolve(cwd || process.cwd(), expandHome(proc.flags.session, home));
-    if (existsSync(candidate)) {
-      assignedFiles.add(candidate);
-      return candidate;
-    }
+    if (existsSync(candidate)) return candidate;
   }
   const opened = openMap.get(proc.pid);
-  if (opened && existsSync(opened)) {
-    assignedFiles.add(opened);
-    return opened;
-  }
-  if (!sessionsDir && !proc.flags.sessionDir) return null;
-  const folder = proc.flags.sessionDir
-    ? resolve(cwd || process.cwd(), expandHome(proc.flags.sessionDir, home))
-    : (cwd ? join(sessionsDir, encodePiCwd(cwd)) : null);
-  if (!folder) return null;
-  const files = listJsonlFiles(folder);
-  if (!files.length) return null;
+  if (opened && existsSync(opened)) return opened;
   if (proc.flags.sessionId) {
-    const suffix = `_${proc.flags.sessionId}.jsonl`;
-    const exact = files.find(f => f.name.endsWith(suffix) || f.name === `${proc.flags.sessionId}.jsonl`);
-    if (exact) {
-      assignedFiles.add(exact.path);
-      return exact.path;
+    const folder = resolveSessionFolder(proc, cwd, sessionsDir, home);
+    if (folder) {
+      const files = listJsonlFiles(folder);
+      const suffix = `_${proc.flags.sessionId}.jsonl`;
+      const exact = files.find(f => f.name.endsWith(suffix) || f.name === `${proc.flags.sessionId}.jsonl`);
+      if (exact) return exact.path;
     }
   }
-  const unassigned = files.find(f => !assignedFiles.has(f.path));
-  if (unassigned) {
-    assignedFiles.add(unassigned.path);
-    return unassigned.path;
-  }
   return null;
+}
+
+function findFuzzySession(proc, cwd, sessionsDir, assignedFiles, home) {
+  if (proc.flags.noSession || proc.flags.session || proc.flags.sessionId) return null;
+  const folder = resolveSessionFolder(proc, cwd, sessionsDir, home);
+  if (!folder) return null;
+  const files = listJsonlFiles(folder);
+  const unassigned = files.find(f => !assignedFiles.has(f.path));
+  return unassigned ? unassigned.path : null;
 }
 
 export function createPiProvider(opts = {}) {
@@ -339,6 +338,7 @@ export function createPiProvider(opts = {}) {
   const isCustomScan = opts.scanProcesses != null;
   let lastScanAt = 0;
   let cachedProcs = [];
+  let hasSuccessfulScan = false;
   const seenProcs = new Map();
   const exitedProcs = [];
   const MAX_EXITED = 10;
@@ -354,8 +354,20 @@ export function createPiProvider(opts = {}) {
         : (home ? join(home, '.pi', 'agent', 'sessions') : null);
 
       if (isCustomScan || currentNow - lastScanAt >= 1200) {
-        cachedProcs = (await scanProcesses()) || [];
-        lastScanAt = currentNow;
+        let scanned = null;
+        try {
+          const raw = await scanProcesses();
+          if (Array.isArray(raw)) scanned = raw;
+        } catch {
+          scanned = null;
+        }
+        if (scanned !== null) {
+          cachedProcs = scanned;
+          hasSuccessfulScan = true;
+          lastScanAt = currentNow;
+        } else if (!hasSuccessfulScan) {
+          return [];
+        }
       }
 
       const liveProcs = [];
@@ -373,21 +385,62 @@ export function createPiProvider(opts = {}) {
       }
 
       const livePids = new Set(liveProcs.map(p => p.pid));
+      // Remove stale exited entries for PIDs that are live again
+      for (let i = exitedProcs.length - 1; i >= 0; i--) {
+        if (livePids.has(exitedProcs[i].pid)) exitedProcs.splice(i, 1);
+      }
+
       const pidList = liveProcs.map(p => p.pid);
       const [cwds, openMap] = await Promise.all([
         readCwds(pidList).catch(() => new Map()),
         readOpenSessions(pidList, sessionsDir).catch(() => new Map())
       ]);
 
+      const procCwds = new Map();
+      for (const proc of liveProcs) {
+        const prev = seenProcs.get(proc.pid);
+        procCwds.set(proc.pid, cwds.get(proc.pid) || prev?.cwd || null);
+      }
+
+      const sessionByPid = new Map();
       const assignedFiles = new Set();
+
+      // Pass 1: reserve explicit bindings (--session, open FD, --session-id)
+      for (const proc of liveProcs) {
+        const explicit = findExplicitSession(proc, procCwds.get(proc.pid), openMap, sessionsDir, home);
+        if (explicit) {
+          sessionByPid.set(proc.pid, explicit);
+          assignedFiles.add(explicit);
+        }
+      }
+
+      // Pass 2: retain sticky previous bindings before guessing by mtime
+      for (const proc of liveProcs) {
+        if (sessionByPid.has(proc.pid)) continue;
+        if (proc.flags.noSession || proc.flags.session || proc.flags.sessionId) continue;
+        const prev = seenProcs.get(proc.pid);
+        if (prev?.sessionFile && existsSync(prev.sessionFile) && !assignedFiles.has(prev.sessionFile)) {
+          sessionByPid.set(proc.pid, prev.sessionFile);
+          assignedFiles.add(prev.sessionFile);
+        }
+      }
+
+      // Pass 3: fuzzy mtime fallback for remaining unmatched processes
+      for (const proc of liveProcs) {
+        if (sessionByPid.has(proc.pid)) continue;
+        const fuzzy = findFuzzySession(proc, procCwds.get(proc.pid), sessionsDir, assignedFiles, home);
+        if (fuzzy) {
+          sessionByPid.set(proc.pid, fuzzy);
+          assignedFiles.add(fuzzy);
+        }
+      }
+
       const agents = [];
 
       for (const proc of liveProcs) {
         const prev = seenProcs.get(proc.pid);
-        const cwd = cwds.get(proc.pid) || prev?.cwd || null;
-        const sessionFile = findSessionForProc(proc, cwd, openMap, sessionsDir, assignedFiles, home)
-          || (prev?.sessionFile && existsSync(prev.sessionFile) && !assignedFiles.has(prev.sessionFile) ? prev.sessionFile : null);
-        if (sessionFile) assignedFiles.add(sessionFile);
+        const cwd = procCwds.get(proc.pid) || null;
+        const sessionFile = sessionByPid.get(proc.pid) || null;
 
         const parsed = sessionFile
           ? parsePiSessionFile(sessionFile, {
@@ -441,10 +494,13 @@ export function createPiProvider(opts = {}) {
         });
       }
 
-      // Move disappeared processes into exitedProcs
+      // Move disappeared processes into exitedProcs (deduplicated by pid)
       for (const [pid, prev] of [...seenProcs.entries()]) {
         if (livePids.has(pid)) continue;
         seenProcs.delete(pid);
+        for (let i = exitedProcs.length - 1; i >= 0; i--) {
+          if (exitedProcs[i].pid === pid) exitedProcs.splice(i, 1);
+        }
         exitedProcs.unshift({
           ...prev,
           endedAt: currentNow

@@ -16,7 +16,8 @@ import { createPiProvider } from "./providers/pi.mjs";
 import {
   collectProviderAgents,
   createExternalDirProvider,
-  loadCustomProviders
+  loadCustomProviders,
+  withTimeout
 } from "./providers/registry.mjs";
 
 const windows = process.platform === "win32";
@@ -297,12 +298,8 @@ async function snapshot(child) {
   if (a.source === "pots-main" || a.source === "pots-child") {
     msgs = messages(a.conversationId);
   } else if (typeof a._getMessages === "function") {
-    try {
-      const loaded = await a._getMessages();
-      if (Array.isArray(loaded)) msgs = loaded;
-    } catch {
-      msgs = [];
-    }
+    const loaded = await withTimeout(Promise.resolve().then(() => a._getMessages()), 1500, []);
+    if (Array.isArray(loaded)) msgs = loaded;
   }
 
   const cleanAgents = agents.map(({ _getMessages, ...rest }) => rest);
