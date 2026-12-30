@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { encodePiCwd, parsePiSessionFile } from './providers/shared.mjs';
+import { computeOutputRate, encodePiCwd, parsePiSessionFile } from './providers/shared.mjs';
 import {
   createPiProvider,
   isPathUnderDir,
@@ -741,4 +741,77 @@ test('pi provider merges default and per-PID dirs for readOpenSessions and --pi-
   const second = await provider.discover(ctx);
   assert.equal(second.filter(a => a.conversationId === 'pi:session:def-rec').length, 1);
   assert.equal(second.filter(a => a.conversationId === 'pi:session:cus-rec').length, 1);
+});
+
+test('computeOutputRate validates turn bounds and parsePiSessionFile computes outputRate from turn timestamps', t => {
+  assert.equal(computeOutputRate(0, 1000, 3000), null);
+  assert.equal(computeOutputRate(-5, 1000, 3000), null);
+  assert.equal(computeOutputRate(100, 1000, 1150), null); // < 200ms
+  assert.equal(computeOutputRate(100, 0, 31 * 60 * 1000), null); // > 30min
+  assert.equal(computeOutputRate(100, 5000, 2000), null); // negative dt
+  assert.equal(computeOutputRate(100, 1000, 3750), 36.4); // 100 / 2.75 = 36.363... -> 36.4
+
+  const dir = makeTmp(t);
+  const file = join(dir, 'rate.jsonl');
+  const base = Date.parse('2026-12-29T12:00:00.000Z');
+  const iso = offset => new Date(base + offset).toISOString();
+
+  writeJsonl(file, [
+    { type: 'session', version: 3, id: 'rate-1', timestamp: iso(0), cwd: '/work/rate' },
+    // Turn 1: user -> assistant in 2s, 50 output tokens -> 25 tok/s (huge input/cacheRead must be ignored)
+    { type: 'message', id: 'u1', parentId: null, timestamp: iso(0), message: { role: 'user', content: 'Run check' } },
+    {
+      type: 'message',
+      id: 'a1',
+      parentId: 'u1',
+      timestamp: iso(2000),
+      message: {
+        role: 'assistant',
+        model: 'local/qwen3',
+        stopReason: 'toolUse',
+        content: [
+          { type: 'toolCall', id: 'tc1', name: 'bash', arguments: { command: 'echo 1' } },
+          { type: 'toolCall', id: 'tc2', name: 'bash', arguments: { command: 'echo 2' } }
+        ],
+        usage: { input: 60000, output: 50, cacheRead: 30000, cacheWrite: 0, totalTokens: 90050 }
+      }
+    },
+    // Tool execution takes 15s (excluded because turnStartAt resets on last parallel toolResult)
+    { type: 'message', id: 'r1', parentId: 'a1', timestamp: iso(17000), message: { role: 'toolResult', toolCallId: 'tc1', toolName: 'bash', content: [{ type: 'text', text: '1' }] } },
+    { type: 'message', id: 'r2', parentId: 'r1', timestamp: iso(18000), message: { role: 'toolResult', toolCallId: 'tc2', toolName: 'bash', content: [{ type: 'text', text: '2' }] } },
+    // Turn 2: 2.5s after last toolResult, 100 output tokens -> 40 tok/s
+    {
+      type: 'message',
+      id: 'a2',
+      parentId: 'r2',
+      timestamp: iso(20500),
+      message: {
+        role: 'assistant',
+        model: 'local/qwen3',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: 'Done' }],
+        usage: { input: 80000, output: 100, cacheRead: 40000, cacheWrite: 0, totalTokens: 120100 }
+      }
+    },
+    // Compaction anchors turnStartAt for Turn 3
+    { type: 'compaction', id: 'cp1', parentId: 'a2', timestamp: iso(30000), summary: 'compacted', usage: { input: 1000, output: 200, totalTokens: 1200 } },
+    // Turn 3: 4s after compaction, 120 output tokens -> 30 tok/s
+    {
+      type: 'message',
+      id: 'a3',
+      parentId: 'cp1',
+      timestamp: iso(34000),
+      message: {
+        role: 'assistant',
+        model: 'local/qwen3',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: 'After compact' }],
+        usage: { input: 5000, output: 120, cacheRead: 0, cacheWrite: 0, totalTokens: 5120 }
+      }
+    }
+  ]);
+
+  const parsed = parsePiSessionFile(file, { home: '/home/demo', lookupContextWindow: () => 131072 });
+  assert.deepEqual(parsed.usage.rateSamples, [25, 40, 30]);
+  assert.equal(parsed.usage.outputRate, 30);
 });

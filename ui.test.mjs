@@ -513,3 +513,108 @@ test('railFooter deduplicates token and cost totals across shared conversationId
  await flush()
  assert.match(el('railFooter').innerHTML,/>3k · \$0\.30</)
 })
+
+test('inspector displays server outputRate without ~ and guards fallback delta against input/cacheRead and initial-bind spikes',async()=>{
+ const serverData={
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:false,
+  selected:'pi-1',
+  agents:[
+   {
+    id:'pi-1',
+    conversationId:'pi:1',
+    title:'Local Qwen',
+    model:'qwen3',
+    state:0,
+    kind:'pi',
+    usage:{input:90000,cacheRead:50000,output:362,total:140362,rateSamples:[24.5,36.2],outputRate:36.2}
+   }
+  ],
+  messages:[]
+ }
+ const mockServer=createMockApp(async()=>sseResponse(serverData),'pi-1')
+ await flush()
+ assert.match(mockServer.el('inspector').innerHTML,/class="spark-val">36\.2 tok\/s</)
+ assert.doesNotMatch(mockServer.el('inspector').innerHTML,/140362 tok\/s/)
+
+ // Fallback path: no rateSamples -> fake Date.now() to verify baseline + output-only delta
+ const els=new Map()
+ function el(id){
+  if(!els.has(id)){
+   const classes=new Set()
+   els.set(id,{
+    id,
+    value:'',
+    innerHTML:'',
+    textContent:'',
+    dataset:{},
+    style:{},
+    scrollTop:0,
+    scrollHeight:0,
+    clientHeight:0,
+    classList:{
+     add:c=>classes.add(c),
+     remove:c=>classes.delete(c),
+     toggle:(c,force)=>force===undefined?(classes.has(c)?(classes.delete(c),false):(classes.add(c),true)):(force?(classes.add(c),true):(classes.delete(c),false)),
+     contains:c=>classes.has(c)
+    },
+    addEventListener(){},
+    querySelectorAll:()=>[],
+    replaceChildren(){this.innerHTML=''},
+    appendChild(){},
+    focus(){}
+   })
+  }
+  return els.get(id)
+ }
+ let nowMs=1_000_000
+ let pushChunk
+ const context=vm.createContext({
+  Date:Object.assign(function(...args){return args.length?new Date(...args):new Date(nowMs)},{now:()=>nowMs}),
+  document:{
+   getElementById:el,
+   querySelector:el,
+   documentElement:el('html'),
+   createElement:tag=>el('tmp-'+tag+'-'+Math.random()),
+   addEventListener(){}
+  },
+  localStorage:{},
+  AbortController,
+  TextDecoderStream,
+  setTimeout:fn=>{const id=globalThis.setTimeout(fn,60000);id.unref?.();return id},
+  clearTimeout:id=>globalThis.clearTimeout(id),
+  fetch:async()=>new Response(new ReadableStream({
+   start(c){pushChunk=payload=>c.enqueue(new TextEncoder().encode('data: '+JSON.stringify(payload)+'\n\n'))}
+  }))
+ })
+ const code=readFileSync('app.js','utf8').replace(/connect\(\)\s*;\s*\}\)\(\)\s*;?\s*$/,"connect('c1');})();")
+ vm.runInContext(code,context)
+ const makeSnap=usage=>({
+  id:'ada',
+  version:'0.9.14',
+  home:'/home/demo',
+  writable:false,
+  selected:'c1',
+  agents:[{id:'c1',conversationId:'2',title:'Worker',model:'local',state:0,parent:'Main',usage}],
+  messages:[]
+ })
+
+ // Tick 1: no usage yet -> shows —
+ pushChunk(makeSnap(undefined))
+ await flush()
+ assert.match(el('inspector').innerHTML,/class="spark-val">—</)
+
+ // Tick 2: initial session attach brings 100500 total (500 output) -> establishes baseline, no spike!
+ nowMs+=1000
+ pushChunk(makeSnap({input:80000,cacheRead:20000,output:500,total:100500}))
+ await flush()
+ assert.match(el('inspector').innerHTML,/class="spark-val">—</)
+
+ // Tick 3: 2s later, +50000 input/cacheRead and +60 output -> ~30 tok/s (NOT ~25030 tok/s)
+ nowMs+=2000
+ pushChunk(makeSnap({input:110000,cacheRead:40000,output:560,total:150560}))
+ await flush()
+ assert.match(el('inspector').innerHTML,/class="spark-val">~30 tok\/s</)
+})

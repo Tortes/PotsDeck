@@ -6,12 +6,15 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync, readdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
+  MAX_RATE_SAMPLES,
   computeContext,
+  computeOutputRate,
   expandHome,
   normalizeContentParts,
   normalizeModelMessages,
   pwdFromCommand,
-  pwdFromToolCall
+  pwdFromToolCall,
+  toTimestampMs
 } from "./providers/shared.mjs";
 import { createPiProvider } from "./providers/pi.mjs";
 import {
@@ -171,25 +174,38 @@ const providers = [
 ];
 
 const usage = new Map();
+const turnStarts = new Map();
 const pwds = new Map();
 const scan = db.prepare("SELECT id,conversation_id AS cid,record FROM pi_entries WHERE id>? ORDER BY id");
 let last = 0;
 
-function parseRecordMessages(record) {
-  if (typeof record !== "string") return [];
+function parseRecord(record) {
+  if (typeof record !== "string") return { msgs: [], recordTs: null };
   try {
     const parsed = JSON.parse(record);
-    if (!Array.isArray(parsed?.model)) return [];
-    return parsed.model.filter(m => m && typeof m === "object");
+    if (!Array.isArray(parsed?.model)) return { msgs: [], recordTs: null };
+    return {
+      msgs: parsed.model.filter(m => m && typeof m === "object"),
+      recordTs: toTimestampMs(parsed.timestamp)
+    };
   } catch {
-    return [];
+    return { msgs: [], recordTs: null };
   }
+}
+
+function parseRecordMessages(record) {
+  return parseRecord(record).msgs;
 }
 
 function update() {
   for (const r of scan.iterate(last)) {
     const k = String(r.cid);
-    for (const msg of parseRecordMessages(r.record)) {
+    const { msgs, recordTs } = parseRecord(r.record);
+    for (const msg of msgs) {
+      const msgTs = toTimestampMs(msg.timestamp) ?? (msgs.length === 1 ? recordTs : null);
+      if ((msg.role === "user" || msg.role === "toolResult") && msgTs != null) {
+        turnStarts.set(k, msgTs);
+      }
       const u = msg.usage;
       if (u && typeof u === "object") {
         const a = usage.get(k) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
@@ -198,7 +214,19 @@ function update() {
         if (stepTokens > 0) a.latest = stepTokens;
         a.total += stepTokens;
         if (u.cost?.total != null) a.cost = (a.cost || 0) + u.cost.total;
+        if (msg.role === "assistant") {
+          const rate = computeOutputRate(u.output, turnStarts.get(k), msgTs);
+          if (rate != null) {
+            if (!Array.isArray(a.rateSamples)) a.rateSamples = [];
+            a.rateSamples.push(rate);
+            if (a.rateSamples.length > MAX_RATE_SAMPLES) a.rateSamples.shift();
+            a.outputRate = rate;
+          }
+        }
         usage.set(k, a);
+      }
+      if (msg.role === "assistant") {
+        turnStarts.delete(k);
       }
       for (const p of normalizeContentParts(msg.content)) {
         if (!p || typeof p !== "object" || p.type !== "toolCall") continue;

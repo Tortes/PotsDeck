@@ -151,3 +151,49 @@ test('external agents are streamed read-only and blocked from POST /task',{timeo
   assert.equal(calls.length,0)
  }finally{proc.kill();await once(proc,'exit')}
 })
+
+test('monitor computes per-turn outputRate and rateSamples from pi_entries timestamps',{timeout:30000},async t=>{
+ const home=mkdtempSync(join(tmpdir(),'pots-rate-'))
+ const dir=join(home,'bots','ada')
+ mkdirSync(dir,{recursive:true})
+ const db=new DatabaseSync(join(dir,'bot.sqlite'))
+ db.exec('CREATE TABLE pi_entries(id INTEGER PRIMARY KEY,conversation_id INTEGER,record TEXT)')
+ const insert=db.prepare('INSERT INTO pi_entries VALUES(NULL,?,?)')
+ const t0=Date.parse('2026-12-29T10:00:00.000Z')
+ // Turn 1: user -> assistant in 2s with 60 output tokens (30 tok/s) and huge input/cacheRead
+ insert.run(2,JSON.stringify({timestamp:t0,model:[{role:'user',content:'Start'}]}))
+ insert.run(2,JSON.stringify({timestamp:t0+2000,model:[{role:'assistant',content:[{type:'toolCall',id:'tc1',name:'bash',arguments:{command:'sleep 10'}}],usage:{input:50000,cacheRead:20000,output:60}}]}))
+ // Tool execution takes 20s (must be excluded from next turn's LLM time)
+ insert.run(2,JSON.stringify({timestamp:t0+22000,model:[{role:'toolResult',toolCallId:'tc1',toolName:'bash',content:[{type:'text',text:'done'}]}]}))
+ // Parallel second toolResult arrives 1s later; Turn 2 should measure from this last toolResult
+ insert.run(2,JSON.stringify({timestamp:t0+23000,model:[{role:'toolResult',toolCallId:'tc2',toolName:'bash',content:[{type:'text',text:'done2'}]}]}))
+ // Turn 2: assistant completes 4s after last toolResult with 100 output tokens (25 tok/s)
+ insert.run(2,JSON.stringify({timestamp:t0+27000,model:[{role:'assistant',content:[{type:'text',text:'All good'}],usage:{input:60000,cacheRead:30000,output:100}}]}))
+ const bot=createServer(async(req,res)=>{
+  let result
+  if(req.url==='/status')result={name:'Ada',version:'test',model:'pi-test'}
+  if(req.url==='/context')result={used:1000,window:200000}
+  if(req.url==='/children')result={children:[{id:'c1',conversationId:'2',title:'Rate test',since:t0}]}
+  if(req.url==='/tools')result={tools:[]}
+  res.end(JSON.stringify({ok:true,result}))
+ })
+ const win=process.platform==='win32'
+ const name='pots-'+createHash('sha256').update(win?dir.toLowerCase():dir).digest('hex').slice(0,16)
+ const sock=join(dir,'control.sock')
+ bot.listen(win?'\\\\.\\pipe\\'+name:Buffer.byteLength(sock)<100?sock:join(tmpdir(),name+'.sock'))
+ await once(bot,'listening')
+ t.after(()=>{bot.close();db.close();rmSync(home,{recursive:true,force:true})})
+
+ const proc=spawn(process.execPath,['monitor.mjs','--no-pi'],{env:{...process.env,POTS_HOME:home},stdio:['ignore','pipe','inherit']})
+ try{
+  const url=new URL(String((await once(proc.stdout,'data'))[0]).trim())
+  const r=await fetch(url.origin+'/events?child=c1')
+  const reader=r.body.pipeThrough(new TextDecoderStream()).getReader()
+  const data=JSON.parse((await reader.read()).value.slice(6))
+  await reader.cancel()
+  const c1=data.agents.find(a=>a.id==='c1')
+  assert.deepEqual(c1.usage.rateSamples,[30,25])
+  assert.equal(c1.usage.outputRate,25)
+  assert.equal(c1.usage.output,160)
+ }finally{proc.kill();await once(proc,'exit')}
+})
