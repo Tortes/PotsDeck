@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { encodePiCwd, expandHome, parsePiSessionFile } from './shared.mjs';
 
@@ -232,10 +232,73 @@ async function defaultReadCwds(pids) {
   return out;
 }
 
-async function defaultReadOpenSessions(pids, sessionsDir) {
+export function isPathUnderDir(filePath, baseDir) {
+  if (!filePath || !baseDir) return false;
+  const normFile = resolve(filePath);
+  const normBase = resolve(baseDir);
+  if (normFile === normBase) return true;
+  const prefix = normBase.endsWith(sep) ? normBase : normBase + sep;
+  return normFile.startsWith(prefix);
+}
+
+export function resolveAgentSessionsDir(agentDir, home, baseDir = process.cwd()) {
+  if (typeof agentDir !== 'string') return null;
+  const trimmed = agentDir.trim();
+  if (!trimmed) return null;
+  return join(resolve(baseDir || process.cwd(), expandHome(trimmed, home)), 'sessions');
+}
+
+export function parseProcEnviron(raw) {
+  const out = {};
+  if (raw == null) return out;
+  const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+  for (const entry of text.split('\0')) {
+    if (entry.startsWith('POTS_CHILD=')) {
+      const val = entry.slice('POTS_CHILD='.length).trim();
+      if (val) out.potsChild = val;
+    } else if (entry.startsWith('PI_CODING_AGENT_DIR=')) {
+      const val = entry.slice('PI_CODING_AGENT_DIR='.length).trim();
+      if (val) out.agentDir = val;
+    }
+  }
+  return out;
+}
+
+export function parseDarwinPsEnv(line) {
+  const m = String(line || '').match(/^\s*(\d+)\s+(.+)$/);
+  if (!m) return null;
+  const pid = Number(m[1]);
+  const envStr = m[2];
+  const potsMatch = envStr.match(/(?:^|\s)POTS_CHILD=([^\s]+)/);
+  const dirMatch = envStr.match(/(?:^|\s)PI_CODING_AGENT_DIR=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|$)/);
+  const potsChild = potsMatch?.[1]?.trim() || undefined;
+  const agentDir = dirMatch?.[1]?.trim() || undefined;
+  return {
+    pid,
+    ...(potsChild ? { potsChild } : {}),
+    ...(agentDir ? { agentDir } : {})
+  };
+}
+
+function dedupeDirs(dirs) {
+  const out = [];
+  const seen = new Set();
+  for (const d of dirs || []) {
+    if (typeof d !== 'string') continue;
+    const trimmed = d.trim();
+    if (!trimmed) continue;
+    const norm = resolve(trimmed);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+  }
+  return out;
+}
+
+async function defaultReadOpenSessions(pids, sessionsDirs) {
   const out = new Map();
-  if (process.platform !== 'linux' || !pids.length || !sessionsDir) return out;
-  const normBase = resolve(sessionsDir);
+  const normBases = dedupeDirs(typeof sessionsDirs === 'string' ? [sessionsDirs] : [...(sessionsDirs || [])]);
+  if (process.platform !== 'linux' || !pids.length || !normBases.length) return out;
   for (const pid of pids) {
     const fdDir = `/proc/${pid}/fd`;
     let entries;
@@ -254,7 +317,7 @@ async function defaultReadOpenSessions(pids, sessionsDir) {
         continue;
       }
       if (!target.endsWith('.jsonl')) continue;
-      if (!resolve(target).startsWith(normBase)) continue;
+      if (!normBases.some(base => isPathUnderDir(target, base))) continue;
       try {
         const st = statSync(target);
         if (st.isFile() && st.mtimeMs > bestMtime) {
@@ -268,20 +331,14 @@ async function defaultReadOpenSessions(pids, sessionsDir) {
   return out;
 }
 
-async function defaultReadPotsChildren(pids) {
+async function defaultReadProcEnvs(pids) {
   const out = new Map();
   if (!pids.length) return out;
   if (process.platform === 'linux') {
     for (const pid of pids) {
       try {
-        const raw = readFileSync(`/proc/${pid}/environ`, 'utf8');
-        for (const entry of raw.split('\0')) {
-          if (entry.startsWith('POTS_CHILD=')) {
-            const val = entry.slice('POTS_CHILD='.length).trim();
-            if (val) out.set(pid, val);
-            break;
-          }
-        }
+        const parsed = parseProcEnviron(readFileSync(`/proc/${pid}/environ`, 'utf8'));
+        if (parsed.potsChild || parsed.agentDir) out.set(pid, parsed);
       } catch {}
     }
     return out;
@@ -293,13 +350,25 @@ async function defaultReadPotsChildren(pids) {
         maxBuffer: 4 * 1024 * 1024
       });
       for (const line of stdout.split('\n')) {
-        const m = line.match(/^\s*(\d+)\s+(.+)$/);
-        if (!m) continue;
-        const pid = Number(m[1]);
-        const envMatch = m[2].match(/\bPOTS_CHILD=([^\s]+)/);
-        if (envMatch && envMatch[1]) out.set(pid, envMatch[1]);
+        const parsed = parseDarwinPsEnv(line);
+        if (!parsed) continue;
+        if (parsed.potsChild || parsed.agentDir) {
+          out.set(parsed.pid, {
+            ...(parsed.potsChild ? { potsChild: parsed.potsChild } : {}),
+            ...(parsed.agentDir ? { agentDir: parsed.agentDir } : {})
+          });
+        }
       }
     } catch {}
+  }
+  return out;
+}
+
+async function defaultReadPotsChildren(pids) {
+  const envs = await defaultReadProcEnvs(pids);
+  const out = new Map();
+  for (const [pid, info] of envs.entries()) {
+    if (info.potsChild) out.set(pid, info.potsChild);
   }
   return out;
 }
@@ -324,14 +393,15 @@ function listJsonlFiles(dir) {
   }
 }
 
-function resolveSessionFolder(proc, cwd, sessionsDir, home) {
+function resolveSessionFolders(proc, cwd, procSessionDirs, home) {
   if (proc.flags.sessionDir) {
-    return resolve(cwd || process.cwd(), expandHome(proc.flags.sessionDir, home));
+    return [resolve(cwd || process.cwd(), expandHome(proc.flags.sessionDir, home))];
   }
-  return sessionsDir && cwd ? join(sessionsDir, encodePiCwd(cwd)) : null;
+  if (!cwd) return [];
+  return dedupeDirs((procSessionDirs || []).map(dir => join(dir, encodePiCwd(cwd))));
 }
 
-function findExplicitSession(proc, cwd, openMap, sessionsDir, home) {
+function findExplicitSession(proc, cwd, openMap, procSessionDirs, home) {
   if (proc.flags.noSession) return null;
   if (proc.flags.session) {
     const candidate = resolve(cwd || process.cwd(), expandHome(proc.flags.session, home));
@@ -340,10 +410,9 @@ function findExplicitSession(proc, cwd, openMap, sessionsDir, home) {
   const opened = openMap.get(proc.pid);
   if (opened && existsSync(opened)) return opened;
   if (proc.flags.sessionId) {
-    const folder = resolveSessionFolder(proc, cwd, sessionsDir, home);
-    if (folder) {
+    const suffix = `_${proc.flags.sessionId}.jsonl`;
+    for (const folder of resolveSessionFolders(proc, cwd, procSessionDirs, home)) {
       const files = listJsonlFiles(folder);
-      const suffix = `_${proc.flags.sessionId}.jsonl`;
       const exact = files.find(f => f.name.endsWith(suffix) || f.name === `${proc.flags.sessionId}.jsonl`);
       if (exact) return exact.path;
     }
@@ -351,12 +420,22 @@ function findExplicitSession(proc, cwd, openMap, sessionsDir, home) {
   return null;
 }
 
-function findFuzzySession(proc, cwd, sessionsDir, assignedFiles, home) {
+function findFuzzySession(proc, cwd, procSessionDirs, assignedFiles, home) {
   if (proc.flags.noSession || proc.flags.session || proc.flags.sessionId) return null;
-  const folder = resolveSessionFolder(proc, cwd, sessionsDir, home);
-  if (!folder) return null;
-  const files = listJsonlFiles(folder);
-  const unassigned = files.find(f => !assignedFiles.has(f.path));
+  const folders = resolveSessionFolders(proc, cwd, procSessionDirs, home);
+  if (!folders.length) return null;
+  const seen = new Set();
+  const allFiles = [];
+  for (const folder of folders) {
+    for (const f of listJsonlFiles(folder)) {
+      const norm = resolve(f.path);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      allFiles.push({ ...f, norm });
+    }
+  }
+  allFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const unassigned = allFiles.find(f => !assignedFiles.has(f.norm));
   return unassigned ? unassigned.path : null;
 }
 
@@ -365,10 +444,13 @@ export function createPiProvider(opts = {}) {
     enabled = true,
     sessionsDir: customSessionsDir,
     recentMinutes = 0,
+    env = process.env,
     scanProcesses = defaultScanProcesses,
     readCwds = defaultReadCwds,
     readOpenSessions = defaultReadOpenSessions,
-    readPotsChildren = defaultReadPotsChildren,
+    readPotsChildren,
+    readAgentDirs,
+    readProcEnvs,
     now = () => Date.now()
   } = opts;
 
@@ -379,6 +461,24 @@ export function createPiProvider(opts = {}) {
   const seenProcs = new Map();
   const exitedProcs = [];
   const MAX_EXITED = 10;
+  const knownSessionDirs = new Set();
+  const MAX_KNOWN_DIRS = 64;
+
+  function rememberSessionDir(dir) {
+    if (!dir || typeof dir !== 'string') return;
+    const norm = resolve(dir);
+    if (knownSessionDirs.has(norm)) {
+      knownSessionDirs.delete(norm);
+      knownSessionDirs.add(norm);
+      return;
+    }
+    while (knownSessionDirs.size >= MAX_KNOWN_DIRS) {
+      const oldest = knownSessionDirs.values().next().value;
+      if (oldest === undefined) break;
+      knownSessionDirs.delete(oldest);
+    }
+    knownSessionDirs.add(norm);
+  }
 
   return {
     name: 'pi',
@@ -386,9 +486,15 @@ export function createPiProvider(opts = {}) {
       if (!enabled) return [];
       const currentNow = now();
       const home = ctx.home;
-      const sessionsDir = customSessionsDir
-        ? expandHome(customSessionsDir, home)
-        : (home ? join(home, '.pi', 'agent', 'sessions') : null);
+      const defaultSessionsDir = customSessionsDir
+        ? resolve(expandHome(customSessionsDir.trim(), home))
+        : (resolveAgentSessionsDir(env?.PI_CODING_AGENT_DIR, home)
+          || (home ? resolve(join(home, '.pi', 'agent', 'sessions')) : null));
+      const fallbackHomeSessionsDir = !customSessionsDir && home
+        ? resolve(join(home, '.pi', 'agent', 'sessions'))
+        : null;
+      rememberSessionDir(defaultSessionsDir);
+      rememberSessionDir(fallbackHomeSessionsDir);
 
       if (isCustomScan || currentNow - lastScanAt >= 1200) {
         let scanned = null;
@@ -422,11 +528,64 @@ export function createPiProvider(opts = {}) {
       }
 
       const rawPidList = liveProcs.map(p => p.pid);
-      const [cwds, openMap, potsChildren] = await Promise.all([
+      const needDefaultProcEnvs = !readProcEnvs && (!readPotsChildren || !readAgentDirs);
+      const [cwds, procEnvs, customPotsChildren, customAgentDirs] = await Promise.all([
         readCwds(rawPidList).catch(() => new Map()),
-        readOpenSessions(rawPidList, sessionsDir).catch(() => new Map()),
-        readPotsChildren(rawPidList).catch(() => new Map())
+        readProcEnvs
+          ? readProcEnvs(rawPidList).catch(() => new Map())
+          : (needDefaultProcEnvs ? defaultReadProcEnvs(rawPidList).catch(() => new Map()) : Promise.resolve(new Map())),
+        readPotsChildren ? readPotsChildren(rawPidList).catch(() => new Map()) : Promise.resolve(null),
+        readAgentDirs ? readAgentDirs(rawPidList).catch(() => new Map()) : Promise.resolve(null)
       ]);
+
+      const potsChildren = new Map();
+      const agentDirs = new Map();
+      if (customPotsChildren) {
+        for (const [pid, val] of customPotsChildren.entries()) {
+          if (val) potsChildren.set(pid, val);
+        }
+      }
+      if (customAgentDirs) {
+        for (const [pid, val] of customAgentDirs.entries()) {
+          if (val) agentDirs.set(pid, val);
+        }
+      }
+      if (procEnvs) {
+        for (const [pid, info] of procEnvs.entries()) {
+          if (!info || typeof info !== 'object') continue;
+          const pc = info.potsChild || info.POTS_CHILD;
+          const ad = info.agentDir || info.PI_CODING_AGENT_DIR;
+          if (!customPotsChildren && pc) potsChildren.set(pid, pc);
+          if (!customAgentDirs && ad) agentDirs.set(pid, ad);
+        }
+      }
+
+      const defaultProcDirs = dedupeDirs([defaultSessionsDir, fallbackHomeSessionsDir]);
+      const rawProcCwds = new Map();
+      const rawProcAgentDirs = new Map();
+      const procSessionDirs = new Map();
+      const explicitFlagSessionDirs = [];
+
+      for (const proc of liveProcs) {
+        const prev = seenProcs.get(proc.pid);
+        const cwd = cwds.get(proc.pid) || prev?.cwd || null;
+        const agentDir = agentDirs.get(proc.pid) || prev?.agentDir || null;
+        rawProcCwds.set(proc.pid, cwd);
+        rawProcAgentDirs.set(proc.pid, agentDir);
+        if (agentDir) {
+          const pidSessionsDir = resolveAgentSessionsDir(agentDir, home, cwd || process.cwd());
+          procSessionDirs.set(proc.pid, pidSessionsDir ? [pidSessionsDir] : []);
+          if (pidSessionsDir) rememberSessionDir(pidSessionsDir);
+        } else {
+          procSessionDirs.set(proc.pid, defaultProcDirs);
+        }
+        if (proc.flags.sessionDir) {
+          explicitFlagSessionDirs.push(resolve(cwd || process.cwd(), expandHome(proc.flags.sessionDir, home)));
+        }
+      }
+
+      const allOpenSearchDirs = dedupeDirs([...knownSessionDirs, ...explicitFlagSessionDirs]);
+      const openMap = await readOpenSessions(rawPidList, allOpenSearchDirs).catch(() => new Map());
 
       // Collapse thin wrapper/shim parent pi processes that have no explicit session
       let collapsed = true;
@@ -473,8 +632,7 @@ export function createPiProvider(opts = {}) {
 
       const procCwds = new Map();
       for (const proc of liveProcs) {
-        const prev = seenProcs.get(proc.pid);
-        procCwds.set(proc.pid, cwds.get(proc.pid) || prev?.cwd || null);
+        procCwds.set(proc.pid, rawProcCwds.get(proc.pid) || null);
       }
 
       const sessionByPid = new Map();
@@ -483,7 +641,7 @@ export function createPiProvider(opts = {}) {
       // Pass 1: reserve explicit bindings (--session, open FD, --session-id)
       // If a live process explicitly claims an exited process's session, drop the stale exited entry.
       for (const proc of liveProcs) {
-        const explicit = findExplicitSession(proc, procCwds.get(proc.pid), openMap, sessionsDir, home);
+        const explicit = findExplicitSession(proc, procCwds.get(proc.pid), openMap, procSessionDirs.get(proc.pid) || [], home);
         if (explicit) {
           const normExplicit = resolve(explicit);
           for (let i = exitedProcs.length - 1; i >= 0; i--) {
@@ -492,7 +650,7 @@ export function createPiProvider(opts = {}) {
             }
           }
           sessionByPid.set(proc.pid, explicit);
-          assignedFiles.add(explicit);
+          assignedFiles.add(normExplicit);
         }
       }
 
@@ -501,24 +659,27 @@ export function createPiProvider(opts = {}) {
         if (sessionByPid.has(proc.pid)) continue;
         if (proc.flags.noSession || proc.flags.session || proc.flags.sessionId) continue;
         const prev = seenProcs.get(proc.pid);
-        if (prev?.sessionFile && existsSync(prev.sessionFile) && !assignedFiles.has(prev.sessionFile)) {
-          sessionByPid.set(proc.pid, prev.sessionFile);
-          assignedFiles.add(prev.sessionFile);
+        if (prev?.sessionFile && existsSync(prev.sessionFile)) {
+          const normPrev = resolve(prev.sessionFile);
+          if (!assignedFiles.has(normPrev)) {
+            sessionByPid.set(proc.pid, prev.sessionFile);
+            assignedFiles.add(normPrev);
+          }
         }
       }
 
       // Reserve remaining exited session files before Pass 3 so new processes don't fuzzy-steal them
       for (const ex of exitedProcs) {
-        if (ex.sessionFile) assignedFiles.add(ex.sessionFile);
+        if (ex.sessionFile) assignedFiles.add(resolve(ex.sessionFile));
       }
 
       // Pass 3: fuzzy mtime fallback for remaining unmatched processes
       for (const proc of liveProcs) {
         if (sessionByPid.has(proc.pid)) continue;
-        const fuzzy = findFuzzySession(proc, procCwds.get(proc.pid), sessionsDir, assignedFiles, home);
+        const fuzzy = findFuzzySession(proc, procCwds.get(proc.pid), procSessionDirs.get(proc.pid) || [], assignedFiles, home);
         if (fuzzy) {
           sessionByPid.set(proc.pid, fuzzy);
-          assignedFiles.add(fuzzy);
+          assignedFiles.add(resolve(fuzzy));
         }
       }
 
@@ -527,6 +688,7 @@ export function createPiProvider(opts = {}) {
       for (const proc of liveProcs) {
         const prev = seenProcs.get(proc.pid);
         const cwd = procCwds.get(proc.pid) || null;
+        const agentDir = rawProcAgentDirs.get(proc.pid) || null;
         const sessionFile = sessionByPid.get(proc.pid) || null;
 
         const parsed = sessionFile
@@ -548,6 +710,7 @@ export function createPiProvider(opts = {}) {
           ppid: proc.ppid,
           parent,
           cwd,
+          agentDir,
           sessionFile,
           flags: proc.flags,
           startedAt,
@@ -588,7 +751,7 @@ export function createPiProvider(opts = {}) {
               lookupContextWindow: ctx.lookupContextWindow
             })
           : null;
-        if (ex.sessionFile) assignedFiles.add(ex.sessionFile);
+        if (ex.sessionFile) assignedFiles.add(resolve(ex.sessionFile));
         const state = parsed?.lastStopReason === 'error' ? 3 : 1;
         agents.push({
           id: `pi-${ex.pid}`,
@@ -610,19 +773,26 @@ export function createPiProvider(opts = {}) {
         });
       }
 
-      // Optional recent finished sessions scan
-      if (recentMinutes > 0 && sessionsDir && existsSync(sessionsDir)) {
+      // Optional recent finished sessions scan merged across all known session dirs
+      if (recentMinutes > 0 && knownSessionDirs.size > 0) {
         const cutoff = currentNow - recentMinutes * 60000;
-        let subdirs = [];
-        try {
-          subdirs = readdirSync(sessionsDir, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => join(sessionsDir, d.name));
-        } catch {}
+        const seenRecentPaths = new Set();
         const recentCandidates = [];
-        for (const sub of subdirs) {
-          for (const f of listJsonlFiles(sub)) {
-            if (assignedFiles.has(f.path)) continue;
-            if (f.mtimeMs < cutoff) continue;
-            recentCandidates.push(f);
+        for (const dir of knownSessionDirs) {
+          if (!existsSync(dir)) continue;
+          let subdirs = [];
+          try {
+            subdirs = readdirSync(dir, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => join(dir, d.name));
+          } catch {}
+          for (const sub of subdirs) {
+            for (const f of listJsonlFiles(sub)) {
+              const norm = resolve(f.path);
+              if (seenRecentPaths.has(norm)) continue;
+              if (assignedFiles.has(norm)) continue;
+              if (f.mtimeMs < cutoff) continue;
+              seenRecentPaths.add(norm);
+              recentCandidates.push(f);
+            }
           }
         }
         recentCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);

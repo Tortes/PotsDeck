@@ -4,7 +4,15 @@ import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodePiCwd, parsePiSessionFile } from './providers/shared.mjs';
-import { createPiProvider, isPiProcess, parsePiArgs } from './providers/pi.mjs';
+import {
+  createPiProvider,
+  isPathUnderDir,
+  isPiProcess,
+  parseDarwinPsEnv,
+  parsePiArgs,
+  parseProcEnviron,
+  resolveAgentSessionsDir
+} from './providers/pi.mjs';
 import {
   collectProviderAgents,
   createExternalDirProvider,
@@ -541,4 +549,196 @@ test('pi provider protects exited session files from fuzzy stealing and drops st
   assert.equal(list.filter(a => a.conversationId === 'pi:s1').length, 1);
   assert.equal(list.find(a => a.conversationId === 'pi:s1').id, 'pi-2003');
   assert.equal(list.find(a => a.id === 'pi-1001'), undefined);
+});
+
+test('parseProcEnviron, parseDarwinPsEnv, resolveAgentSessionsDir, and isPathUnderDir handle edge cases', () => {
+  const buf = Buffer.from('HOME=/home/demo\0POTS_CHILD=c7\0PI_CODING_AGENT_DIR=/opt/my pi agent\0OTHER=1\0', 'utf8');
+  assert.deepEqual(parseProcEnviron(buf), {
+    potsChild: 'c7',
+    agentDir: '/opt/my pi agent'
+  });
+  assert.deepEqual(parseProcEnviron('FOO=bar\0PI_CODING_AGENT_DIR=   \0'), {});
+  assert.deepEqual(parseProcEnviron('MY_POTS_CHILD=x\0MY_PI_CODING_AGENT_DIR=/wrong\0'), {});
+
+  assert.deepEqual(
+    parseDarwinPsEnv('  4210 node cli.js POTS_CHILD=c9 PI_CODING_AGENT_DIR=/Users/a/My Agent Dir HOME=/Users/a'),
+    { pid: 4210, potsChild: 'c9', agentDir: '/Users/a/My Agent Dir' }
+  );
+  assert.deepEqual(
+    parseDarwinPsEnv('99 node cli.js PI_CODING_AGENT_DIR=/opt/agent-end'),
+    { pid: 99, agentDir: '/opt/agent-end' }
+  );
+  assert.deepEqual(
+    parseDarwinPsEnv('100 node cli.js PI_CODING_AGENT_DIR= HOME=/Users/a'),
+    { pid: 100 }
+  );
+
+  assert.equal(resolveAgentSessionsDir('~/custom-pi', '/home/demo'), '/home/demo/custom-pi/sessions');
+  assert.equal(resolveAgentSessionsDir('   ', '/home/demo'), null);
+
+  assert.equal(isPathUnderDir('/a/sessions/cwd/f.jsonl', '/a/sessions'), true);
+  assert.equal(isPathUnderDir('/a/sessions', '/a/sessions'), true);
+  assert.equal(isPathUnderDir('/a/sessions2/f.jsonl', '/a/sessions'), false);
+});
+
+test('pi provider derives default sessions dir from env.PI_CODING_AGENT_DIR with ~/ expansion', async t => {
+  const home = makeTmp(t);
+  const cwd = '/work/env-default';
+  const envSessionsDir = join(home, 'alt-pi', 'sessions');
+  const cwdDir = join(envSessionsDir, encodePiCwd(cwd));
+  mkdirSync(cwdDir, { recursive: true });
+
+  const ts = '2026-12-29T10:00:00.000Z';
+  writeJsonl(join(cwdDir, '2026-12-29_env1.jsonl'), [
+    { type: 'session', version: 3, id: 'env1', timestamp: ts, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: ts, message: { role: 'user', content: 'From env dir' } }
+  ]);
+
+  const provider = createPiProvider({
+    env: { PI_CODING_AGENT_DIR: '~/alt-pi' },
+    scanProcesses: async () => [{ pid: 5000, ppid: 1, args: 'pi' }],
+    readCwds: async () => new Map([[5000, cwd]]),
+    readOpenSessions: async () => new Map(),
+    readProcEnvs: async () => new Map(),
+    now: () => Date.now()
+  });
+
+  const list = await provider.discover({ home, lookupContextWindow: () => 200000 });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].conversationId, 'pi:env1');
+  assert.equal(list[0].title, 'From env dir');
+});
+
+test('pi provider resolves concurrent pi processes in same cwd with different per-PID PI_CODING_AGENT_DIR values', async t => {
+  const home = makeTmp(t);
+  const cwd = '/work/shared-repo';
+  const dirA = join(home, 'agent-a');
+  const dirB = join(home, 'agent-b');
+  const dirDefault = join(home, '.pi', 'agent');
+  const ts = '2026-12-29T10:00:00.000Z';
+
+  for (const [root, sid, text] of [
+    [dirA, 'sess-a', 'Agent A task'],
+    [dirB, 'sess-b', 'Agent B task'],
+    [dirDefault, 'sess-def', 'Default task']
+  ]) {
+    const folder = join(root, 'sessions', encodePiCwd(cwd));
+    mkdirSync(folder, { recursive: true });
+    writeJsonl(join(folder, `2026-12-29_${sid}.jsonl`), [
+      { type: 'session', version: 3, id: sid, timestamp: ts, cwd },
+      { type: 'message', id: 'u1', parentId: null, timestamp: ts, message: { role: 'user', content: text } }
+    ]);
+  }
+
+  const provider = createPiProvider({
+    env: {},
+    scanProcesses: async () => [
+      { pid: 5001, ppid: 1, args: 'pi' },
+      { pid: 5002, ppid: 1, args: 'pi' },
+      { pid: 5003, ppid: 1, args: 'pi' }
+    ],
+    readCwds: async () => new Map([[5001, cwd], [5002, cwd], [5003, cwd]]),
+    readOpenSessions: async () => new Map(),
+    readProcEnvs: async () => new Map([
+      [5001, { agentDir: dirA, potsChild: 'c1' }],
+      [5002, { agentDir: dirB }]
+    ]),
+    now: () => Date.now()
+  });
+
+  const list = await provider.discover({ home, lookupContextWindow: () => 200000 });
+  assert.equal(list.length, 3);
+  const a1 = list.find(a => a.id === 'pi-5001');
+  const a2 = list.find(a => a.id === 'pi-5002');
+  const a3 = list.find(a => a.id === 'pi-5003');
+  assert.equal(a1.conversationId, 'pi:sess-a');
+  assert.equal(a1.parent, 'c1');
+  assert.equal(a2.conversationId, 'pi:sess-b');
+  assert.equal(a2.parent, 'Main');
+  assert.equal(a3.conversationId, 'pi:sess-def');
+});
+
+test('pi provider isolates empty custom per-PID PI_CODING_AGENT_DIR from default ~/.pi/agent/sessions', async t => {
+  const home = makeTmp(t);
+  const cwd = '/work/isolated';
+  const emptyAgentDir = join(home, 'empty-agent');
+  const defFolder = join(home, '.pi', 'agent', 'sessions', encodePiCwd(cwd));
+  mkdirSync(defFolder, { recursive: true });
+  mkdirSync(join(emptyAgentDir, 'sessions'), { recursive: true });
+
+  const ts = '2026-12-29T10:00:00.000Z';
+  writeJsonl(join(defFolder, '2026-12-29_old-def.jsonl'), [
+    { type: 'session', version: 3, id: 'old-def', timestamp: ts, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: ts, message: { role: 'user', content: 'Unrelated default' } }
+  ]);
+
+  const provider = createPiProvider({
+    env: {},
+    scanProcesses: async () => [{ pid: 6001, ppid: 1, args: 'pi' }],
+    readCwds: async () => new Map([[6001, cwd]]),
+    readOpenSessions: async () => new Map(),
+    readAgentDirs: async () => new Map([[6001, emptyAgentDir]]),
+    now: () => Date.now()
+  });
+
+  const list = await provider.discover({ home, lookupContextWindow: () => 200000 });
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, 'pi-6001');
+  assert.equal(list[0].conversationId, 'pi:6001');
+});
+
+test('pi provider merges default and per-PID dirs for readOpenSessions and --pi-recent even after exit', async t => {
+  const home = makeTmp(t);
+  const cwd = '/work/merged';
+  const customAgentDir = join(home, 'custom-agent');
+  const defaultSessionsDir = join(home, '.pi', 'agent', 'sessions');
+  const customSessionsDir = join(customAgentDir, 'sessions');
+  const defFolder = join(defaultSessionsDir, encodePiCwd(cwd));
+  const customFolder = join(customSessionsDir, encodePiCwd(cwd));
+  mkdirSync(defFolder, { recursive: true });
+  mkdirSync(customFolder, { recursive: true });
+
+  const nowMs = Date.now();
+  const recentIso = new Date(nowMs - 60_000).toISOString();
+  const defRecent = join(defFolder, '2026-12-29_def-rec.jsonl');
+  const customRecent = join(customFolder, '2026-12-29_cus-rec.jsonl');
+
+  writeJsonl(defRecent, [
+    { type: 'session', version: 3, id: 'def-rec', timestamp: recentIso, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: recentIso, message: { role: 'user', content: 'Default recent' } },
+    { type: 'message', id: 'a1', parentId: 'u1', timestamp: recentIso, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] } }
+  ]);
+  writeJsonl(customRecent, [
+    { type: 'session', version: 3, id: 'cus-rec', timestamp: recentIso, cwd },
+    { type: 'message', id: 'u1', parentId: null, timestamp: recentIso, message: { role: 'user', content: 'Custom recent' } },
+    { type: 'message', id: 'a1', parentId: 'u1', timestamp: recentIso, message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'done' }] } }
+  ]);
+
+  let lastOpenDirs = [];
+  let procs = [{ pid: 7001, ppid: 1, args: 'pi --no-session' }];
+  const provider = createPiProvider({
+    env: {},
+    recentMinutes: 60,
+    scanProcesses: async () => procs,
+    readCwds: async () => new Map(procs.map(p => [p.pid, cwd])),
+    readOpenSessions: async (_pids, dirs) => {
+      lastOpenDirs = dirs;
+      return new Map();
+    },
+    readProcEnvs: async () => new Map([[7001, { agentDir: customAgentDir }]]),
+    now: () => nowMs
+  });
+
+  const ctx = { home, lookupContextWindow: () => 200000 };
+  const first = await provider.discover(ctx);
+  assert.ok(lastOpenDirs.includes(defaultSessionsDir));
+  assert.ok(lastOpenDirs.includes(customSessionsDir));
+  assert.equal(first.filter(a => a.conversationId === 'pi:session:def-rec').length, 1);
+  assert.equal(first.filter(a => a.conversationId === 'pi:session:cus-rec').length, 1);
+
+  // Even after PID 7001 exits, customSessionsDir stays in knownSessionDirs for merged --pi-recent scanning
+  procs = [];
+  const second = await provider.discover(ctx);
+  assert.equal(second.filter(a => a.conversationId === 'pi:session:def-rec').length, 1);
+  assert.equal(second.filter(a => a.conversationId === 'pi:session:cus-rec').length, 1);
 });
