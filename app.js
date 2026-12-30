@@ -15,6 +15,12 @@
     if (num >= 1e3) return (num / 1e3).toFixed(1).replace(/\.0$/, '') + 'k';
     return String(num);
   };
+  const fmtRate = v => {
+    if (v == null || !Number.isFinite(v)) return '—';
+    if (v >= 100) return String(Math.round(v));
+    if (v >= 10) return v.toFixed(1).replace(/\.0$/, '');
+    return v.toFixed(1);
+  };
   const fmtElapsed = sec => {
     const s = Math.max(0, Math.floor(sec));
     const h = Math.floor(s / 3600);
@@ -107,7 +113,7 @@
       cacheHit: '缓存',
       contextTitle: '上下文',
       compactAt: '压缩',
-      throughput: '速率变化',
+      throughput: '输出速率',
       tokPerSec: 'tok/s',
       tokenUsage: 'Tokens',
       input: '输入',
@@ -190,7 +196,7 @@
       cacheHit: 'cache',
       contextTitle: 'Context',
       compactAt: 'compact @',
-      throughput: 'Throughput',
+      throughput: 'Output rate',
       tokPerSec: 'tok/s',
       tokenUsage: 'Tokens',
       input: 'Input',
@@ -470,23 +476,67 @@
   function recordSparkline(nextData) {
     const now = Date.now();
     for (const a of nextData.agents) {
-      const total = a.usage?.total ?? 0;
-      const entry = sparkMap.get(a.id);
-      if (!entry) {
-        sparkMap.set(a.id, { lastTotal: total, lastAt: now, samples: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] });
+      const serverSamples = Array.isArray(a.usage?.rateSamples)
+        ? a.usage.rateSamples.filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+        : null;
+      const singleServerRate = (serverSamples == null || serverSamples.length === 0)
+        && typeof a.usage?.outputRate === 'number'
+        && Number.isFinite(a.usage.outputRate)
+        && a.usage.outputRate >= 0
+        ? [a.usage.outputRate]
+        : null;
+      const authoritativeSamples = serverSamples && serverSamples.length > 0
+        ? serverSamples
+        : singleServerRate;
+      if (authoritativeSamples) {
+        sparkMap.set(a.id, {
+          cid: a.conversationId,
+          hasUsage: true,
+          lastOutput: Number(a.usage?.output) || 0,
+          lastAt: now,
+          samples: authoritativeSamples.slice(-14),
+          estimated: false
+        });
         continue;
       }
-      const dt = Math.max(1, (now - entry.lastAt) / 1000);
-      const delta = Math.max(0, total - entry.lastTotal);
+
+      const hasUsage = Boolean(a.usage && typeof a.usage === 'object');
+      const output = hasUsage ? (Number(a.usage.output) || 0) : 0;
+      const entry = sparkMap.get(a.id);
+      if (!entry || entry.cid !== a.conversationId) {
+        sparkMap.set(a.id, {
+          cid: a.conversationId,
+          hasUsage,
+          lastOutput: output,
+          lastAt: now,
+          samples: [],
+          estimated: true
+        });
+        continue;
+      }
+      if (!entry.hasUsage) {
+        if (hasUsage) {
+          entry.hasUsage = true;
+          entry.lastOutput = output;
+        }
+        entry.lastAt = now;
+        continue;
+      }
+      if (output < entry.lastOutput) {
+        entry.lastOutput = output;
+        entry.lastAt = now;
+        continue;
+      }
+      const delta = output - entry.lastOutput;
       if (delta > 0) {
-        const rate = Math.round(delta / dt);
+        const dt = Math.max(1, (now - entry.lastAt) / 1000);
+        const rate = Math.round((delta / dt) * 10) / 10;
         entry.samples.push(rate);
         if (entry.samples.length > 14) entry.samples.shift();
-        entry.lastTotal = total;
+        entry.lastOutput = output;
         entry.lastAt = now;
-      } else if (dt >= 4.5 && a.state !== 0) {
-        entry.samples.push(0);
-        if (entry.samples.length > 14) entry.samples.shift();
+        entry.estimated = true;
+      } else if (a.state !== 0) {
         entry.lastAt = now;
       }
     }
@@ -1169,9 +1219,10 @@
   }
 
   function buildSparklineSvg(samples) {
-    const pts = samples && samples.length ? samples : [0, 0, 0, 0, 0, 0];
+    const raw = Array.isArray(samples) ? samples : [];
+    const pts = raw.length === 0 ? [0, 0, 0, 0, 0, 0] : (raw.length === 1 ? [raw[0], raw[0]] : raw);
     const w = 236, h = 40, pad = 3;
-    const max = Math.max(10, ...pts);
+    const max = Math.max(10, ...pts) * 1.15;
     const step = (w - pad * 2) / Math.max(1, pts.length - 1);
     const coords = pts.map((v, i) => [pad + i * step, h - pad - ((v / max) * (h - pad * 2))]);
     const line = coords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
@@ -1219,8 +1270,11 @@
     const ctx = a.context || { used: u.latest ?? 0, window: null, compactAt: null, pct: null };
     const sum = (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
     const denom = Math.max(1, sum);
-    const sparkSamples = sparkMap.get(a.id)?.samples || [0, 0, 0, 0, 0, 0];
-    const latestRate = sparkSamples[sparkSamples.length - 1] || 0;
+    const sparkEntry = sparkMap.get(a.id);
+    const sparkSamples = sparkEntry?.samples || [];
+    const latestRateLabel = sparkSamples.length > 0
+      ? `${sparkEntry?.estimated ? '~' : ''}${fmtRate(sparkSamples[sparkSamples.length - 1])} ${esc(tr('tokPerSec'))}`
+      : '—';
 
     const segments = [
       { label: tr('input'), val: u.input || 0, color: 'var(--pd-tok-in)' },
@@ -1265,7 +1319,7 @@
         <div class="spark-card">
           <div class="spark-head">
             <span>${esc(tr('throughput'))}</span>
-            <span class="spark-val">${latestRate} ${esc(tr('tokPerSec'))}</span>
+            <span class="spark-val">${latestRateLabel}</span>
           </div>
           ${buildSparklineSvg(sparkSamples)}
         </div>

@@ -156,13 +156,27 @@ export function encodePiCwd(cwd) {
   return `--${stripped.replace(/[/\\:]/g, '-')}--`;
 }
 
-function toTimestampMs(val) {
+export const MAX_RATE_SAMPLES = 14;
+const MIN_TURN_MS = 200;
+const MAX_TURN_MS = 30 * 60 * 1000;
+
+export function toTimestampMs(val) {
   if (typeof val === 'number' && Number.isFinite(val)) return val;
   if (typeof val === 'string' && val) {
     const parsed = Date.parse(val);
     if (Number.isFinite(parsed)) return parsed;
   }
   return null;
+}
+
+export function computeOutputRate(outputTokens, startMs, endMs) {
+  const out = Number(outputTokens);
+  if (!Number.isFinite(out) || out <= 0) return null;
+  if (typeof startMs !== 'number' || !Number.isFinite(startMs)) return null;
+  if (typeof endMs !== 'number' || !Number.isFinite(endMs)) return null;
+  const dtMs = endMs - startMs;
+  if (dtMs < MIN_TURN_MS || dtMs > MAX_TURN_MS) return null;
+  return Math.round((out / (dtMs / 1000)) * 10) / 10;
 }
 
 function accumulateUsage(target, u, { updateLatest = false } = {}) {
@@ -269,6 +283,8 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
   let lastEntryAt = null;
   let lastEntryRole = null;
   let lastStopReason = null;
+  let turnStartAt = null;
+  const rateSamples = [];
 
   const pendingCallIds = new Set();
   let pendingUnnamedCalls = 0;
@@ -292,6 +308,7 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
         accumulateUsage(usage, e.usage, { updateLatest: false });
         hasUsage = true;
       }
+      if (ts != null) turnStartAt = ts;
     } else if (e.type === 'custom_message' && e.display !== false) {
       const content = e.content;
       const parts = normalizeContentParts(content);
@@ -303,6 +320,7 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
           msg: { role: 'user', content, timestamp: ts }
         });
       }
+      if (ts != null) turnStartAt = ts;
     } else if (e.type === 'message' && e.message && typeof e.message === 'object') {
       const msg = e.message;
       const role = msg.role;
@@ -316,6 +334,7 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
       }
       if (role === 'user') {
         if (!firstUserText) firstUserText = extractFirstLine(msg.content);
+        if (ts != null) turnStartAt = ts;
         pendingCallIds.clear();
         pendingUnnamedCalls = 0;
         lastStopReason = null;
@@ -326,7 +345,13 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
         if (msg.usage && typeof msg.usage === 'object') {
           accumulateUsage(usage, msg.usage, { updateLatest: true });
           hasUsage = true;
+          const rate = computeOutputRate(msg.usage.output, turnStartAt, ts);
+          if (rate != null) {
+            rateSamples.push(rate);
+            if (rateSamples.length > MAX_RATE_SAMPLES) rateSamples.shift();
+          }
         }
+        turnStartAt = null;
         if (typeof msg.stopReason === 'string') lastStopReason = msg.stopReason;
         if (msg.stopReason === 'error' || msg.stopReason === 'aborted') {
           pendingCallIds.clear();
@@ -343,6 +368,7 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
           }
         }
       } else if (role === 'toolResult') {
+        if (ts != null) turnStartAt = ts;
         const parts = normalizeContentParts(msg.content);
         const partCallId = parts.find(p => p && typeof p === 'object' && (p.toolCallId || p.id));
         const toolCallId = msg.toolCallId || partCallId?.toolCallId || partCallId?.id;
@@ -360,6 +386,10 @@ export function parsePiSessionFile(filePath, { home, defaultWorkspace, lookupCon
   );
 
   const hasPendingToolCall = pendingCallIds.size > 0 || pendingUnnamedCalls > 0;
+  if (rateSamples.length > 0) {
+    usage.rateSamples = rateSamples;
+    usage.outputRate = rateSamples[rateSamples.length - 1];
+  }
   const finalUsage = hasUsage ? usage : undefined;
   const context = computeContext(usage.latest ?? 0, null, null, model, lookupContextWindow);
 
