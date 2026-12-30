@@ -7,6 +7,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   computeContext,
+  expandHome,
   normalizeContentParts,
   normalizeModelMessages,
   pwdFromCommand,
@@ -90,30 +91,38 @@ function ask(path, body) {
 }
 
 const customWindows = new Map();
-try {
-  const parsed = JSON.parse(readFileSync(join(userHome, ".pi", "agent", "models.json"), "utf8"));
-  const addModel = (provider, m) => {
-    if (!m || typeof m !== "object" || typeof m.contextWindow !== "number" || m.contextWindow <= 0) return;
-    if (typeof m.id === "string" && m.id) {
-      customWindows.set(m.id.toLowerCase(), m.contextWindow);
-      if (provider) customWindows.set(`${provider}/${m.id}`.toLowerCase(), m.contextWindow);
-    }
-  };
-  if (parsed?.providers && typeof parsed.providers === "object") {
-    for (const [provider, cfg] of Object.entries(parsed.providers)) {
-      if (Array.isArray(cfg?.models)) for (const m of cfg.models) addModel(provider, m);
-    }
-  } else if (Array.isArray(parsed)) {
-    for (const m of parsed) addModel("", m);
-  } else if (Array.isArray(parsed?.models)) {
-    for (const m of parsed.models) addModel("", m);
-  } else if (parsed && typeof parsed === "object") {
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "number" && v > 0) customWindows.set(k.toLowerCase(), v);
-      else if (v && typeof v.contextWindow === "number" && v.contextWindow > 0) customWindows.set(k.toLowerCase(), v.contextWindow);
-    }
+const modelFiles = [...new Set([
+  join(userHome, ".pi", "agent", "models.json"),
+  ...(process.env.PI_CODING_AGENT_DIR?.trim()
+    ? [join(resolve(expandHome(process.env.PI_CODING_AGENT_DIR.trim(), userHome)), "models.json")]
+    : [])
+])];
+const addModel = (provider, m) => {
+  if (!m || typeof m !== "object" || typeof m.contextWindow !== "number" || m.contextWindow <= 0) return;
+  if (typeof m.id === "string" && m.id) {
+    customWindows.set(m.id.toLowerCase(), m.contextWindow);
+    if (provider) customWindows.set(`${provider}/${m.id}`.toLowerCase(), m.contextWindow);
   }
-} catch {}
+};
+for (const modelFile of modelFiles) {
+  try {
+    const parsed = JSON.parse(readFileSync(modelFile, "utf8"));
+    if (parsed?.providers && typeof parsed.providers === "object") {
+      for (const [provider, cfg] of Object.entries(parsed.providers)) {
+        if (Array.isArray(cfg?.models)) for (const m of cfg.models) addModel(provider, m);
+      }
+    } else if (Array.isArray(parsed)) {
+      for (const m of parsed) addModel("", m);
+    } else if (Array.isArray(parsed?.models)) {
+      for (const m of parsed.models) addModel("", m);
+    } else if (parsed && typeof parsed === "object") {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === "number" && v > 0) customWindows.set(k.toLowerCase(), v);
+        else if (v && typeof v.contextWindow === "number" && v.contextWindow > 0) customWindows.set(k.toLowerCase(), v.contextWindow);
+      }
+    }
+  } catch {}
+}
 
 function lookupContextWindow(model) {
   if (!model) return null;

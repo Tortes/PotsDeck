@@ -30,9 +30,10 @@ PotsDeck 默认自动发现本机运行中的 `pi` 进程（无需改动 `pi` �
 ### 工作原理
 - **进程探测**：通过 `ps -eo pid=,ppid=,args=` 扫描进程（默认 `1.2s` 节流缓存），自动排除 `monitor.mjs`、`pi-durable-bot`、`pots` 及 shell/grep 等包装进程；支持直接启动的 `pi` / `pi-coding-agent` 以及经由 `node` / `bun` / `tsx` / `deno` 启动的 CLI 入口。
 - **工作目录与会话匹配**：
-  - Linux 下读取 `/proc/<pid>/cwd` 与 `/proc/<pid>/fd` 打开的 `.jsonl`；
-  - macOS 下批量执行 `lsof -a -d cwd -p <pids> -Fn`；
-  - 按优先级匹配会话文件：`--session` > 打开的 FD > `--session-dir` / `~/.pi/agent/sessions/--<encoded-cwd>--/`（按 `--session-id` 精确匹配，否则取该目录下最新未分配的 `.jsonl`，防止同目录多开串台）。
+  - Linux 下读取 `/proc/<pid>/cwd`、`/proc/<pid>/environ`（提取 `POTS_CHILD` 与 `PI_CODING_AGENT_DIR`）与 `/proc/<pid>/fd` 打开的 `.jsonl`；
+  - macOS 下批量执行 `lsof -a -d cwd -p <pids> -Fn` 与 `ps eww -o pid=,command= -p <pids>`（提取 `POTS_CHILD` 与 `PI_CODING_AGENT_DIR`）；
+  - 默认会话目录按 `$PI_CODING_AGENT_DIR/sessions` 推导，未设置时回退到 `~/.pi/agent/sessions`；每个存活 `pi` 进程若自带 `PI_CODING_AGENT_DIR`，则优先并隔离使用该进程自己的 `<PI_CODING_AGENT_DIR>/sessions`，同时在打开的 FD 匹配与 `--pi-recent` 扫描中自动合并所有已发现的目录；
+  - 按优先级匹配会话文件：`--session` > 打开的 FD > `--session-dir` / 进程对应会话目录下的 `--<encoded-cwd>--/`（按 `--session-id` 精确匹配，否则取该目录下最新未分配的 `.jsonl`，防止同目录多开串台）。
 - **JSONL 树解析**：复用 `providers/shared.mjs` 中的 `parsePiSessionFile()`（基于 `mtimeMs + size` 缓存，上限 200 项），沿最后一条树节点的 `parentId` 回溯活跃分支，提取 `session_info.name`、`model_change`、`usage`（含 `compaction` / `branch_summary` / `usage` 条目）、`context`、`pwd`、`toolCall`/`toolResult`（保留 `toolCallId` 和 `isError`）以及 `pending` 工具调用状态。
 - **状态与退出保留**：
   - 若活跃分支最后一次停止原因为 `error` → `Failed`（`3`）；
@@ -47,7 +48,7 @@ PotsDeck 默认自动发现本机运行中的 `pi` 进程（无需改动 `pi` �
 # 禁用本地 pi 进程扫描
 node monitor.mjs --bot ada --no-pi
 
-# 指定自定义 pi 会话目录（默认 ~/.pi/agent/sessions）
+# 指定自定义 pi 会话目录（默认 $PI_CODING_AGENT_DIR/sessions 或 ~/.pi/agent/sessions）
 node monitor.mjs --bot ada --pi-sessions-dir ~/custom-pi-sessions
 
 # 额外显示最近 30 分钟内更新过但已退出的历史 pi 会话
